@@ -1,6 +1,9 @@
 import { NextRequest, NextResponse } from "next/server";
 import { RecapAgent } from "@/lib/agents/RecapAgent";
-import { RecapRequestSchema } from "@/types/agents";
+import { ingestDocument } from "@/lib/rag/retrieve";
+import type { MeetingSetup } from "@/types/meeting";
+import type { StrategyBrief } from "@/types/strategy";
+import type { Commitment } from "@/types/commitment";
 
 export const runtime = "nodejs";
 export const maxDuration = 60;
@@ -8,24 +11,51 @@ export const maxDuration = 60;
 export async function POST(req: NextRequest) {
   try {
     const body = await req.json();
-    const parsed = RecapRequestSchema.safeParse(body);
+    const { meetingId, setup, fullTranscript, strategy, commitments } = body as {
+      meetingId: string;
+      setup: MeetingSetup;
+      fullTranscript: string;
+      strategy: StrategyBrief;
+      commitments: Commitment[];
+    };
 
-    if (!parsed.success) {
-      return NextResponse.json(
-        { error: "Invalid request", details: parsed.error.flatten() },
-        { status: 400 }
-      );
+    if (!meetingId || !fullTranscript || !setup || !strategy || !commitments) {
+      return NextResponse.json({ error: "Missing required fields" }, { status: 400 });
     }
 
     const agent = new RecapAgent();
-    const result = await agent.run(parsed.data);
+    const recap = await agent.run(setup, fullTranscript, strategy, commitments);
 
-    return NextResponse.json(result);
+    // This enables future meetings with this same counterparty to retrieve history from this meeting via RAG — 
+    // 'what did they say about budget in the last meeting?' becomes answerable.
+    const ingestContent = `
+MEETING RECAP WITH ${setup.counterpartyCompany}
+Meeting Topic: ${setup.meetingTopic}
+
+SUMMARY:
+${recap.outcome}
+
+WHAT WORKED:
+${recap.whatWorked}
+
+WHAT TO IMPROVE:
+${recap.whatToImprove}
+
+ACTION ITEMS:
+${JSON.stringify(recap.actionItems, null, 2)}
+
+FULL TRANSCRIPT:
+${fullTranscript}
+    `.trim();
+
+    await ingestDocument(meetingId, ingestContent, {
+      sourceType: "recap",
+      sourceDate: new Date().toISOString()
+    });
+
+    return NextResponse.json(recap);
   } catch (error) {
     console.error("[/api/recap] Error:", error);
-    return NextResponse.json(
-      { error: "Recap agent failed", message: String(error) },
-      { status: 500 }
-    );
+    return NextResponse.json({ error: "Failed to generate recap" }, { status: 500 });
   }
 }

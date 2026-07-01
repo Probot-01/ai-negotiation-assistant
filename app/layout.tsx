@@ -17,6 +17,8 @@ export const metadata: Metadata = {
   },
 };
 
+import { MeetingProvider } from "@/lib/context/MeetingContext";
+
 export default function RootLayout({
   children,
 }: Readonly<{
@@ -24,7 +26,9 @@ export default function RootLayout({
 }>) {
   return (
     <html lang="en" suppressHydrationWarning>
-      <body>{children}</body>
+      <body>
+        <MeetingProvider>{children}</MeetingProvider>
+      </body>
     </html>
   );
 }

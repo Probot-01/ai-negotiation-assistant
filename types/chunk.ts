@@ -19,7 +19,7 @@ export interface DocumentChunkMetadata {
    * The type of source document this chunk belongs to.
    * Mirrors ResearchSource.sourceType for cross-referencing.
    */
-  sourceType: "news" | "filing" | "job_posting" | "social" | "review" | "other" | "upload" | "research" | "transcript";
+  sourceType: "news" | "filing" | "job_posting" | "social" | "review" | "other" | "upload" | "research" | "transcript" | "recap" | "outcome";
   /**
    * ISO date string of when the source was published or uploaded.
    * Used to prefer recent sources during retrieval.
