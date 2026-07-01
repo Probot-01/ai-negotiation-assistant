@@ -55,12 +55,12 @@ export interface StrategyResult {
 // ─── Live Monitor / Analyze Agent ────────────────────────────────────────────
 
 export const AnalyzeRequestSchema = z.object({
-  /** The latest chunk of transcript text */
-  transcriptChunk: z.string().min(1),
-  /** Full conversation history so far (summarized) */
-  conversationSummary: z.string().optional(),
-  /** Original strategy/objectives from setup */
-  sessionContext: z.string().optional(),
+  meetingId: z.string().min(1),
+  newTranscriptSegment: z.object({
+    speaker: z.enum(["us", "them"]),
+    text: z.string().min(1),
+  }),
+  isFirstCall: z.boolean(),
 });
 
 export type AnalyzeRequest = z.infer<typeof AnalyzeRequestSchema>;
