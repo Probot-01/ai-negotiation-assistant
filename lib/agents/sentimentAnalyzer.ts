@@ -16,12 +16,12 @@ export interface SentimentTurn {
 
 const HEDGE_PHRASES = [
   "perhaps", "maybe", "we'd need to check", "i'm not sure",
-  "it depends", "possibly", "we'll have to see"
+  "it depends", "possibly", "we'll have to see", "honestly"
 ];
 
 const RESISTANCE_PHRASES = [
   "that won't work", "we can't do that", "that's not possible",
-  "that's too much", "we need more time"
+  "that's too much", "we need more time", "quite tight"
 ];
 
 const ENTHUSIASM_PHRASES = [

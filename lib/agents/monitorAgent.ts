@@ -1,9 +1,20 @@
-import Anthropic from "@anthropic-ai/sdk";
+// [ANTHROPIC - RESTORE LATER]
+// import Anthropic from "@anthropic-ai/sdk";
+// let _client: Anthropic | null = null;
+// function getAnthropicClient(): Anthropic {
+//   if (!_client) {
+//     _client = new Anthropic({ apiKey: process.env.ANTHROPIC_API_KEY });
+//   }
+//   return _client;
+// }
+
+// [GROQ - TEMPORARY]
+import groq, { groqWithRetry } from '@/lib/groqClient'
+
 import type { ConversationState } from "./conversationState";
-import { analyzeSentiment } from "./sentimentAnalyzer";
+import { analyzeSentiment } from "@/lib/agents/sentimentAnalyzer";
 import { queryGraph } from "@/lib/db/knowledgeGraph";
 import { retrieveContext } from "@/lib/rag/retrieve";
-import type { buildCachedSystemPrompt } from "./cachedContext";
 import type { LiveInsight } from "@/types/insight";
 
 /**
@@ -12,49 +23,67 @@ import type { LiveInsight } from "@/types/insight";
  * learn to ignore the panel because it's noisy.
  */
 
-let _client: Anthropic | null = null;
-function getAnthropicClient(): Anthropic {
-  if (!_client) {
-    _client = new Anthropic({ apiKey: process.env.ANTHROPIC_API_KEY });
-  }
-  return _client;
-}
+// [ANTHROPIC - RESTORE LATER]
+// const GENERATE_INSIGHTS_TOOL: Anthropic.Tool = {
+//   name: "generate_insights",
+//   description: "Returns insights generated from the live meeting context.",
+//   input_schema: {
+//     type: "object",
+//     properties: {
+//       insights: {
+//         type: "array",
+//         items: {
+//           type: "object",
+//           properties: {
+//             id: { type: "string", description: "UUID for the insight" },
+//             type: { type: "string", enum: ["opportunity", "warning", "question", "flag", "commitment"] },
+//             text: { type: "string" },
+//             tier: { type: "string", enum: ["interrupt", "pause", "query"] },
+//             relatedEntityIds: { type: "array", items: { type: "string" } },
+//             timestamp: { type: "string", description: "ISO string" },
+//             sourceQuote: { type: "string" }
+//           },
+//           required: ["id", "type", "text", "tier", "relatedEntityIds", "timestamp"]
+//         },
+//         description: "Max 3 insights. Can be empty if nothing notable happened.",
+//       }
+//     },
+//     required: ["insights"]
+//   }
+// };
 
-const GENERATE_INSIGHTS_TOOL: Anthropic.Tool = {
-  name: "generate_insights",
-  description: "Returns insights generated from the live meeting context.",
-  input_schema: {
-    type: "object",
-    properties: {
-      insights: {
-        type: "array",
-        items: {
-          type: "object",
-          properties: {
-            id: { type: "string", description: "UUID for the insight" },
-            type: { type: "string", enum: ["opportunity", "warning", "question", "flag", "commitment"] },
-            text: { type: "string" },
-            tier: { type: "string", enum: ["interrupt", "pause", "query"] },
-            relatedEntityIds: { type: "array", items: { type: "string" } },
-            timestamp: { type: "string", description: "ISO string" },
-            sourceQuote: { type: "string" }
-          },
-          required: ["id", "type", "text", "tier", "relatedEntityIds", "timestamp"]
+// [GROQ - TEMPORARY]
+const GROQ_INSIGHTS_SCHEMA = {
+  type: "object",
+  properties: {
+    insights: {
+      type: "array",
+      items: {
+        type: "object",
+        properties: {
+          id: { type: "string" },
+          type: { type: "string", enum: ["opportunity", "warning", "question", "flag", "commitment"] },
+          text: { type: "string" },
+          tier: { type: "string", enum: ["interrupt", "pause", "query"] },
+          relatedEntityIds: { type: "array", items: { type: "string" } },
+          timestamp: { type: "string" },
+          sourceQuote: { type: "string" }
         },
-        description: "Max 3 insights. Can be empty if nothing notable happened.",
+        required: ["id", "type", "text", "tier", "relatedEntityIds", "timestamp"]
       }
-    },
-    required: ["insights"]
-  }
+    }
+  },
+  required: ["insights"]
 };
 
 export class MonitorAgent {
   async analyze(
     conversationState: ConversationState, 
     meetingId: string, 
-    cachedSystemPrompt: ReturnType<typeof buildCachedSystemPrompt>
+    cachedSystemPrompt: string
   ): Promise<LiveInsight[]> {
-    const client = getAnthropicClient();
+    // [ANTHROPIC - RESTORE LATER]
+    // const client = getAnthropicClient();
     
     // Run 1, 2, 3 in parallel
     const [sentimentSignal, graphData, ragChunks] = await Promise.all([
@@ -97,22 +126,45 @@ Analyze this moment in the negotiation. Return AT MOST 3 insights. Return an EMP
 
 Every insight must be traceable to something specific just said or a specific retrieved fact. Never give generic advice.`;
 
-    const response = await client.messages.create({
-      model: "claude-3-5-sonnet-20241022",
+    // [ANTHROPIC - RESTORE LATER]
+    // const response = await client.messages.create({
+    //   model: "claude-3-5-sonnet-20241022",
+    //   max_tokens: 1500,
+    //   temperature: 0,
+    //   system: cachedSystemPrompt,
+    //   messages: [{ role: "user", content: userMessage }],
+    //   tools: [GENERATE_INSIGHTS_TOOL],
+    //   tool_choice: { type: "tool", name: "generate_insights" }
+    // });
+    // const toolUseBlock = response.content.find(b => b.type === "tool_use");
+    // if (!toolUseBlock || toolUseBlock.type !== "tool_use") {
+    //   return [];
+    // }
+    // const input = toolUseBlock.input as Record<string, unknown>;
+    // if (!Array.isArray(input.insights)) {
+    //   return [];
+    // }
+
+    // [GROQ - TEMPORARY] JSON mode with retry
+    const response = await groqWithRetry({
+      model: 'llama-3.3-70b-versatile',
+      messages: [
+        { role: 'system', content: `${cachedSystemPrompt}\n\nCRITICAL: Respond with ONLY valid JSON. No markdown, no backticks, no explanation. Raw JSON only matching this structure: ${JSON.stringify(GROQ_INSIGHTS_SCHEMA)}` },
+        { role: 'user', content: userMessage }
+      ],
       max_tokens: 1500,
       temperature: 0,
-      system: cachedSystemPrompt,
-      messages: [{ role: "user", content: userMessage }],
-      tools: [GENERATE_INSIGHTS_TOOL],
-      tool_choice: { type: "tool", name: "generate_insights" }
+      response_format: { type: 'json_object' }
     });
 
-    const toolUseBlock = response.content.find(b => b.type === "tool_use");
-    if (!toolUseBlock || toolUseBlock.type !== "tool_use") {
-      return [];
+    const raw = response.choices[0].message.content || "{}";
+    let input: Record<string, unknown> = {};
+    try {
+      input = JSON.parse(raw);
+    } catch(e) {
+      console.error('[GROQ] JSON parse failed', raw);
     }
 
-    const input = toolUseBlock.input as Record<string, unknown>;
     if (!Array.isArray(input.insights)) {
       return [];
     }

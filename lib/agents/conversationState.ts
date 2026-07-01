@@ -1,4 +1,7 @@
-import Anthropic from "@anthropic-ai/sdk";
+// [ANTHROPIC - RESTORE LATER]
+// import Anthropic from "@anthropic-ai/sdk";
+// [GROQ - TEMPORARY]
+import groq, { groqWithRetry } from '@/lib/groqClient'
 import type { Commitment } from "@/types/commitment";
 
 export interface Turn {
@@ -12,11 +15,13 @@ export class ConversationState {
   public compressedSummary: string = "";
   public commitments: Commitment[] = [];
 
-  private client: Anthropic;
+  // [ANTHROPIC - RESTORE LATER]
+  // private client: Anthropic;
   private readonly MAX_WORDS_BEFORE_COMPRESSION = 750;
 
   constructor() {
-    this.client = new Anthropic({ apiKey: process.env.ANTHROPIC_API_KEY });
+    // [ANTHROPIC - RESTORE LATER]
+    // this.client = new Anthropic({ apiKey: process.env.ANTHROPIC_API_KEY });
   }
 
   /**
@@ -61,18 +66,28 @@ ${oldSegment}
 Return updated combined summary.`;
 
     try {
-      const response = await this.client.messages.create({
-        model: "claude-3-5-sonnet-20241022",
-        max_tokens: 1000,
-        temperature: 0,
-        messages: [{ role: "user", content: prompt }]
-      });
+      // [ANTHROPIC - RESTORE LATER]
+      // const response = await this.client.messages.create({
+      //   model: "claude-3-5-sonnet-20241022",
+      //   max_tokens: 1000,
+      //   temperature: 0,
+      //   messages: [{ role: "user", content: prompt }]
+      // });
+      //
+      // const newSummary = response.content
+      //   .filter((b) => b.type === "text")
+      //   .map((b) => (b as { type: "text"; text: string }).text)
+      //   .join("")
+      //   .trim();
 
-      const newSummary = response.content
-        .filter((b) => b.type === "text")
-        .map((b) => (b as { type: "text"; text: string }).text)
-        .join("")
-        .trim();
+      // [GROQ - TEMPORARY] with retry
+      const response = await groqWithRetry({
+        model: 'llama-3.3-70b-versatile',
+        messages: [{ role: 'user', content: prompt }],
+        max_tokens: 1000,
+        temperature: 0
+      });
+      const newSummary = (response.choices[0].message.content || "").trim();
 
       this.compressedSummary = newSummary;
       // Remove the compressed portion from recentTurns

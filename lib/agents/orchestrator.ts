@@ -1,22 +1,27 @@
-import Anthropic from "@anthropic-ai/sdk";
+// [ANTHROPIC - RESTORE LATER]
+// import Anthropic from "@anthropic-ai/sdk";
+// let _client: Anthropic | null = null;
+// function getAnthropicClient(): Anthropic {
+//   if (!_client) {
+//     _client = new Anthropic({ apiKey: process.env.ANTHROPIC_API_KEY });
+//   }
+//   return _client;
+// }
+
+// [GROQ - TEMPORARY]
+import groq, { groqWithRetry } from '@/lib/groqClient'
+
 import type { MeetingSetup } from "@/types/meeting";
 import type { ResearchSummary, ResearchSource, ResearchFinding } from "@/types/research";
 import type { StrategyBrief } from "@/types/strategy";
-import { ResearchAgent, EXTRACT_FINDINGS_TOOL } from "./researchAgent";
+import { ResearchAgent } from "./researchAgent";
 import { StrategyAgent } from "./strategyAgent";
 import { extractEntities } from "@/lib/rag/entityExtractor";
 import { ingestDocument } from "@/lib/rag/retrieve";
 import { addEntities } from "@/lib/db/knowledgeGraph";
 
-let _client: Anthropic | null = null;
-function getAnthropicClient(): Anthropic {
-  if (!_client) {
-    _client = new Anthropic({ apiKey: process.env.ANTHROPIC_API_KEY });
-  }
-  return _client;
-}
-
 export type ProgressCallback = (stage: string, message?: string, data?: unknown) => void;
+
 
 export class Orchestrator {
   /**
@@ -35,23 +40,20 @@ export class Orchestrator {
     try {
       const researchAgent = new ResearchAgent();
       researchSummary = await researchAgent.run(setup, meetingId);
-      console.log(`[Orchestrator] ResearchAgent completed in ${Date.now() - t0}ms`);
-    } catch (researchError) {
-      console.error(`[Orchestrator] ResearchAgent failed, triggering fallback:`, researchError);
-      
-      // 3. Fallback: Simpler 2-search fixed logic
-      try {
-        const t1 = Date.now();
-        researchSummary = await this.fallbackResearch(setup, meetingId);
-        console.log(`[Orchestrator] Fallback research completed in ${Date.now() - t1}ms`);
-      } catch (fallbackError) {
-        console.error(`[Orchestrator] Fallback research also failed:`, fallbackError);
-        throw new Error("Failed to gather any research data. Please check your API keys or try again later.");
-      }
+      console.log(`[Orchestrator] Research succeeded: ${researchSummary.sources.length} sources in ${Date.now() - t0}ms`);
+    } catch (err) {
+      console.error(`[Orchestrator] Research agent threw:`, err);
+      throw err; // re-throw so the API route sees it
     }
 
     if (onProgress) onProgress('research_complete', undefined, researchSummary);
     if (onProgress) onProgress('strategizing', 'Building your strategy brief...');
+
+    // Pause to avoid hitting Groq's rate limit after the research burst of calls
+    // [ANTHROPIC - RESTORE LATER] Remove this sleep when switching back to Claude
+    console.log('[Orchestrator] Research complete. Pausing 5s before strategy to avoid rate limits...');
+    await new Promise(resolve => setTimeout(resolve, 5000));
+    console.log('[Orchestrator] Starting strategy agent...');
 
     // 2. Run Strategy Agent
     const t2 = Date.now();
@@ -155,7 +157,6 @@ export class Orchestrator {
     }
 
     // Extract findings using Claude
-    const client = getAnthropicClient();
     const observePrompt = `
 Here are search results for ${setup.counterpartyCompany}:
 ${JSON.stringify(sources, null, 2)}
@@ -164,21 +165,66 @@ Extract factual findings relevant to a negotiation about ${setup.meetingTopic}.
 Note confidence (high/medium/low) based on source quality. Use the 'id' field from the sources as 'supportingSourceIds'.
     `.trim();
 
-    const observeResponse = await client.messages.create({
-      model: "claude-3-5-sonnet-20241022",
+    // [ANTHROPIC - RESTORE LATER]
+    // const client = getAnthropicClient();
+    // const observeResponse = await client.messages.create({
+    //   model: "claude-3-5-sonnet-20241022",
+    //   max_tokens: 1000,
+    //   temperature: 0,
+    //   tools: [EXTRACT_FINDINGS_TOOL],
+    //   tool_choice: { type: "tool", name: "extract_findings" },
+    //   messages: [{ role: "user", content: observePrompt }]
+    // });
+    // const toolUseBlock = observeResponse.content.find((block) => block.type === "tool_use");
+    // if (toolUseBlock && toolUseBlock.type === "tool_use") {
+    //   const input = toolUseBlock.input as Record<string, unknown>;
+    //   if (input.findings && Array.isArray(input.findings)) {
+    //     findings.push(...input.findings);
+    //   }
+    // }
+
+    // [GROQ - TEMPORARY] JSON mode
+    const GROQ_SCHEMA = {
+      type: "object",
+      properties: {
+        findings: {
+          type: "array",
+          items: {
+            type: "object",
+            properties: {
+              claim: { type: "string" },
+              supportingSourceIds: { type: "array", items: { type: "string" } },
+              confidence: { type: "string", enum: ["high", "medium", "low"] }
+            },
+            required: ["claim", "supportingSourceIds", "confidence"]
+          }
+        },
+        gaps: { type: "array", items: { type: "string" } }
+      },
+      required: ["findings", "gaps"]
+    };
+
+    const observeResponse = await groqWithRetry({
+      model: 'llama-3.3-70b-versatile',
+      messages: [
+        { role: 'system', content: `CRITICAL: Respond with ONLY valid JSON. No markdown, no backticks, no explanation. Raw JSON only matching this structure: ${JSON.stringify(GROQ_SCHEMA)}` },
+        { role: 'user', content: observePrompt }
+      ],
       max_tokens: 1000,
       temperature: 0,
-      tools: [EXTRACT_FINDINGS_TOOL],
-      tool_choice: { type: "tool", name: "extract_findings" },
-      messages: [{ role: "user", content: observePrompt }]
+      response_format: { type: 'json_object' }
     });
 
-    const toolUseBlock = observeResponse.content.find((block) => block.type === "tool_use");
-    if (toolUseBlock && toolUseBlock.type === "tool_use") {
-      const input = toolUseBlock.input as Record<string, unknown>;
-      if (input.findings && Array.isArray(input.findings)) {
-        findings.push(...input.findings);
-      }
+    const raw = observeResponse.choices[0].message.content || "{}";
+    let input: Record<string, unknown> = {};
+    try {
+      input = JSON.parse(raw);
+    } catch(e) {
+      console.error('[GROQ] JSON parse failed', raw);
+    }
+
+    if (input.findings && Array.isArray(input.findings)) {
+      findings.push(...input.findings);
     }
 
     // Ingest into RAG & Knowledge Graph
