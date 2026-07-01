@@ -1,31 +1,57 @@
-import { NextRequest, NextResponse } from "next/server";
-import { ResearchAgent } from "@/lib/agents/ResearchAgent";
-import { ResearchRequestSchema } from "@/types/agents";
+import { NextRequest } from "next/server";
+import { Orchestrator } from "@/lib/agents/orchestrator";
+import type { MeetingSetup } from "@/types/meeting";
 
 export const runtime = "nodejs";
-export const maxDuration = 60;
+export const maxDuration = 120; // Allow 2 minutes for full pipeline
 
 export async function POST(req: NextRequest) {
   try {
     const body = await req.json();
-    const parsed = ResearchRequestSchema.safeParse(body);
+    const meetingId = body.meetingId;
+    const setup = body.setup as MeetingSetup;
 
-    if (!parsed.success) {
-      return NextResponse.json(
-        { error: "Invalid request", details: parsed.error.flatten() },
-        { status: 400 }
+    if (!meetingId || !setup) {
+      return new Response(
+        JSON.stringify({ error: "Missing meetingId or setup payload" }),
+        { status: 400, headers: { "Content-Type": "application/json" } }
       );
     }
 
-    const agent = new ResearchAgent();
-    const result = await agent.run(parsed.data);
+    const encoder = new TextEncoder();
+    const orchestrator = new Orchestrator();
 
-    return NextResponse.json(result);
+    const stream = new ReadableStream({
+      async start(controller) {
+        const onProgress = (stage: string, message?: string, data?: unknown) => {
+          const payload = JSON.stringify({ stage, message, data });
+          // SSE format requires data: prefix and double newline
+          controller.enqueue(encoder.encode(`data: ${payload}\n\n`));
+        };
+
+        try {
+          await orchestrator.prepareMeetingBrief(setup, meetingId, onProgress);
+          controller.close();
+        } catch (error) {
+          const errMessage = orchestrator.explainFailure(error instanceof Error ? error : new Error(String(error)));
+          onProgress("error", errMessage);
+          controller.close();
+        }
+      }
+    });
+
+    return new Response(stream, {
+      headers: {
+        "Content-Type": "text/event-stream",
+        "Cache-Control": "no-cache, no-transform",
+        "Connection": "keep-alive",
+      },
+    });
   } catch (error) {
-    console.error("[/api/research] Error:", error);
-    return NextResponse.json(
-      { error: "Research agent failed", message: String(error) },
-      { status: 500 }
+    console.error("[/api/research] Request parsing error:", error);
+    return new Response(
+      JSON.stringify({ error: "Failed to parse request" }),
+      { status: 400, headers: { "Content-Type": "application/json" } }
     );
   }
 }

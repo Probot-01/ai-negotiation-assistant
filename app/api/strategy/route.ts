@@ -1,33 +1,33 @@
-import { NextRequest } from "next/server";
-import { StrategyAgent } from "@/lib/agents/StrategyAgent";
-import { StrategyRequestSchema } from "@/types/agents";
+import { NextRequest, NextResponse } from "next/server";
+import { StrategyAgent } from "@/lib/agents/strategyAgent";
+import type { MeetingSetup } from "@/types/meeting";
+import type { ResearchSummary } from "@/types/research";
 
 export const runtime = "nodejs";
-export const maxDuration = 60;
+export const maxDuration = 120;
 
 export async function POST(req: NextRequest) {
   try {
     const body = await req.json();
-    const parsed = StrategyRequestSchema.safeParse(body);
+    const setup = body.setup as MeetingSetup;
+    const research = body.research as ResearchSummary;
 
-    if (!parsed.success) {
-      return new Response(
-        JSON.stringify({ error: "Invalid request", details: parsed.error.flatten() }),
-        { status: 400, headers: { "Content-Type": "application/json" } }
+    if (!setup || !research) {
+      return NextResponse.json(
+        { error: "Invalid request, missing setup or research summary" },
+        { status: 400 }
       );
     }
 
     const agent = new StrategyAgent();
-    const stream = await agent.runStreaming(parsed.data);
+    const result = await agent.run(setup, research);
 
-    return new Response(stream, {
-      headers: { "Content-Type": "text/plain; charset=utf-8" },
-    });
+    return NextResponse.json(result);
   } catch (error) {
     console.error("[/api/strategy] Error:", error);
-    return new Response(
-      JSON.stringify({ error: "Strategy agent failed", message: String(error) }),
-      { status: 500, headers: { "Content-Type": "application/json" } }
+    return NextResponse.json(
+      { error: "Strategy agent failed", message: String(error) },
+      { status: 500 }
     );
   }
 }

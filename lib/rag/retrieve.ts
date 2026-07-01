@@ -59,7 +59,7 @@ export async function ingestDocument(
   meetingId: string,
   text: string,
   metadata: Omit<ChunkerMetadataInput, "sourceId"> & { sourceId?: string }
-): Promise<void> {
+): Promise<number> {
   // Ensure we have a sourceId
   const sourceId = metadata.sourceId ?? crypto.randomUUID();
   
@@ -71,4 +71,6 @@ export async function ingestDocument(
 
   // 3. Store
   await upsertChunks(meetingId, embeddedChunks);
+
+  return chunks.length;
 }
