@@ -13,12 +13,12 @@ export async function POST(req: NextRequest) {
     const rawBody = await req.json();
     console.log('RAW BODY RECEIVED:', JSON.stringify(rawBody, null, 2));
 
-    const meetingId = rawBody.meetingId;
+    const { meetingId, setup: unvalidatedSetup } = rawBody;
     if (!meetingId) {
       return Response.json({ error: "Missing meetingId payload" }, { status: 400 });
     }
 
-    const result = MeetingSetupSchema.safeParse(rawBody);
+    const result = MeetingSetupSchema.safeParse(unvalidatedSetup);
     if (!result.success) {
       console.error('Validation failed:', result.error.flatten());
       return Response.json({ error: 'Invalid input', details: result.error.flatten() }, { status: 400 });

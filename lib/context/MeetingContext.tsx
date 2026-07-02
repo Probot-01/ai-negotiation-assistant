@@ -66,8 +66,16 @@ export function MeetingProvider({ children }: { children: React.ReactNode }) {
   const setMeetingData = (id: string, newSetup: MeetingSetup) => {
     setMeetingId(id);
     setSetup(newSetup);
+    setResearch(null);
+    setStrategy(null);
+    setFullTranscript(null);
+    setCommitments(null);
     localStorage.setItem("meetingId", id);
     localStorage.setItem("meetingSetup", JSON.stringify(newSetup));
+    localStorage.removeItem("meetingResearch");
+    localStorage.removeItem("meetingStrategy");
+    localStorage.removeItem("meetingTranscript");
+    localStorage.removeItem("meetingCommitments");
   };
 
   const setAnalysisData = (newResearch: ResearchSummary, newStrategy: StrategyBrief) => {

@@ -19,8 +19,21 @@ export async function POST(req: NextRequest) {
       commitments: Commitment[];
     };
 
-    if (!meetingId || !fullTranscript || !setup || !strategy || !commitments) {
+    console.log('[Recap] Received:', {
+      meetingId,
+      transcriptLength: fullTranscript?.length,
+      hasStrategy: !!strategy
+    });
+
+    if (!meetingId || !setup || !strategy) {
       return NextResponse.json({ error: "Missing required fields" }, { status: 400 });
+    }
+
+    if (!fullTranscript || fullTranscript.length < 10) {
+      return NextResponse.json(
+        { error: 'Transcript is empty or too short to generate a recap' },
+        { status: 400 }
+      );
     }
 
     const agent = new RecapAgent();

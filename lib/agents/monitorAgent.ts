@@ -89,7 +89,10 @@ export class MonitorAgent {
     const [sentimentSignal, graphData, ragChunks] = await Promise.all([
       Promise.resolve(analyzeSentiment(conversationState.recentTurns)),
       Promise.resolve(queryGraph(meetingId, conversationState.extractMentionedNames())),
-      retrieveContext(meetingId, conversationState.getFullContext())
+      retrieveContext(meetingId, conversationState.getFullContext()).catch(err => {
+        console.warn('[MonitorAgent] RAG context retrieval failed:', err.message);
+        return [];
+      })
     ]);
 
     const recentTurnsFormatted = conversationState.recentTurns

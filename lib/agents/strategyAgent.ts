@@ -129,6 +129,10 @@ export class StrategyAgent {
     } catch (e) {
       console.error('[GROQ] JSON parse failed, raw response:', raw);
     }
+    
+    try {
+      require('fs').writeFileSync('scratch/strategy_raw.json', JSON.stringify(input, null, 2));
+    } catch (e) {}
 
     // Type coercion to ensure it matches StrategyBrief at runtime.
     return {
@@ -137,15 +141,17 @@ export class StrategyAgent {
       theirConstraints: Array.isArray(input.theirConstraints) ? input.theirConstraints.map(String) : [],
       ourLeveragePoints: Array.isArray(input.ourLeveragePoints) ? input.ourLeveragePoints.map(String) : [],
       recommendedStrategy: String(input.recommendedStrategy),
-      suggestedQuestions: Array.isArray(input.suggestedQuestions) && input.suggestedQuestions.length >= 5
-        ? [
-            String(input.suggestedQuestions[0]),
-            String(input.suggestedQuestions[1]),
-            String(input.suggestedQuestions[2]),
-            String(input.suggestedQuestions[3]),
-            String(input.suggestedQuestions[4]),
-          ]
-        : ["?", "?", "?", "?", "?"],
+      suggestedQuestions: (() => {
+        const qs = input.suggestedQuestions || input.questions || input.suggested_questions || input.tacticalQuestions || [];
+        const qList = Array.isArray(qs) ? qs : [];
+        return [
+          String(qList[0] || "?"),
+          String(qList[1] || "?"),
+          String(qList[2] || "?"),
+          String(qList[3] || "?"),
+          String(qList[4] || "?"),
+        ] as [string, string, string, string, string];
+      })(),
       redFlags: Array.isArray(input.redFlags) ? input.redFlags.map(String) : [],
       batnaReminder: String(input.batnaReminder),
     };

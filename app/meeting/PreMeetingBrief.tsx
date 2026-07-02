@@ -238,7 +238,9 @@ export function PreMeetingBrief() {
 
           {renderSection("Tactical Questions", (
             <ul className="space-y-3">
-              {localStrategy.suggestedQuestions.map((q, i) => (
+              {(localStrategy.suggestedQuestions || [])
+                .filter(q => q && q !== '?' && q.length > 3)
+                .map((q, i) => (
                 <li key={i} className="flex gap-3 bg-neutral-950 p-3 rounded border border-neutral-800">
                   <span className="text-neutral-500 font-mono text-xs">{i+1}.</span>
                   <span>{q}</span>

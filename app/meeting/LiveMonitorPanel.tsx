@@ -5,6 +5,7 @@ import { useMeeting } from "@/lib/context/MeetingContext";
 import type { LiveInsight } from "@/types/insight";
 import type { Commitment } from "@/types/commitment";
 import { useRouter } from "next/navigation";
+import { AudioCapture } from "@/lib/audio/audioCapture";
 
 type SpeakerMapping = "me" | "them"; // 'me' == 'us' in API
 type InsightWithFade = LiveInsight & { faded?: boolean };
@@ -20,7 +21,7 @@ export function LiveMonitorPanel() {
   const { meetingId, setRecapData } = useMeeting();
   const router = useRouter();
   
-  const [isRecording, setIsRecording] = useState(false);
+  const [isListening, setIsListening] = useState(false);
   const [speaker0Is, setSpeaker0Is] = useState<SpeakerMapping>("me");
   
   const [consentGranted, setConsentGranted] = useState(false);
@@ -36,9 +37,9 @@ export function LiveMonitorPanel() {
   const [queryResponse, setQueryResponse] = useState<string | null>(null);
   const [isQuerying, setIsQuerying] = useState(false);
 
-  const mediaRecorderRef = useRef<MediaRecorder | null>(null);
-  const socketRef = useRef<WebSocket | null>(null);
+  const captureRef = useRef<AudioCapture | null>(null);
   const isFirstCallRef = useRef(true);
+  const [audioStatus, setAudioStatus] = useState<string>('idle');
 
   useEffect(() => {
     let timer: NodeJS.Timeout;
@@ -50,129 +51,90 @@ export function LiveMonitorPanel() {
     return () => clearInterval(timer);
   }, [rateLimitCountdown]);
 
-  // Deepgram connection
-  const startRecording = async () => {
-    try {
-      const tokenRes = await fetch("/api/deepgram/token");
-      const { key } = await tokenRes.json();
-      if (!key) throw new Error("No Deepgram key");
-
-      const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
-      const mediaRecorder = new MediaRecorder(stream, { mimeType: "audio/webm" });
-      mediaRecorderRef.current = mediaRecorder;
-
-      const ws = new WebSocket("wss://api.deepgram.com/v1/listen?model=nova-2&diarize=true&smart_format=true", ["token", key]);
-      socketRef.current = ws;
-
-      ws.onopen = () => {
-        setIsRecording(true);
-        mediaRecorder.addEventListener("dataavailable", (e) => {
-          if (e.data.size > 0 && ws.readyState === 1) {
-            ws.send(e.data);
-          }
-        });
-        mediaRecorder.start(250);
-      };
-
-      ws.onmessage = (message) => {
-        const received = JSON.parse(message.data);
-        const transcriptText = received.channel?.alternatives[0]?.transcript;
-        if (transcriptText && received.is_final) {
-          // Simplification: taking the speaker of the first word
-          const words = received.channel.alternatives[0].words;
-          const speakerId = words && words.length > 0 ? words[0].speaker : 0;
-          
-          const newSeg: TranscriptSegment = {
-            id: received.metadata.request_id,
-            speakerId,
-            text: transcriptText,
-            isFinal: true
-          };
-
-          setTranscript(prev => [...prev, newSeg]);
-          
-          const wordsCount = transcriptText.split(" ").length;
-          setWordCountSinceAnalyze(prev => {
-            const nextCount = prev + wordsCount;
-            if (nextCount >= 50) {
-              triggerAnalysis(newSeg.speakerId, transcriptText);
-              return 0; // reset
-            }
-            return nextCount;
-          });
-        }
-      };
-
-      ws.onclose = () => setIsRecording(false);
-    } catch (err) {
-      console.error("Microphone/Deepgram error:", err);
+  const startListening = async () => {
+    if (!consentGranted) {
+      alert('Please confirm all participants consent to recording.')
+      return
     }
-  };
-
-  const stopRecording = () => {
-    if (mediaRecorderRef.current) {
-      mediaRecorderRef.current.stop();
-      mediaRecorderRef.current.stream.getTracks().forEach(track => track.stop());
-    }
-    if (socketRef.current) {
-      socketRef.current.close();
-    }
-    setIsRecording(false);
-  };
-
-  const triggerAnalysis = async (lastSpeakerId: number, lastText: string) => {
-    if (!meetingId) return;
-
-    const mappedSpeaker = lastSpeakerId === 0 
-      ? (speaker0Is === "me" ? "us" : "them")
-      : (speaker0Is === "me" ? "them" : "us");
-
-    try {
-      const res = await fetch("/api/analyze", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          meetingId,
-          newTranscriptSegment: { speaker: mappedSpeaker, text: lastText },
-          isFirstCall: isFirstCallRef.current
-        })
-      });
+    
+    captureRef.current = new AudioCapture()
+    
+    await captureRef.current.start({
+      deepgramApiKey: process.env.NEXT_PUBLIC_DEEPGRAM_API_KEY!,
       
-      if (res.status === 429) {
-        setRateLimitCountdown(20);
-        return;
-      }
-      
-      isFirstCallRef.current = false;
-
-      if (res.ok) {
-        const data = await res.json();
-        if (data.insights) {
-          // Add new insights, setting a timeout for 'pause' tier to fade
-          const newInsights: InsightWithFade[] = data.insights.map((i: LiveInsight) => ({ ...i, faded: false }));
-          setInsights(prev => {
-            // keep existing + new
-            const merged = [...newInsights, ...prev];
-            return merged.slice(0, 10); // keep last 10 max
-          });
-
-          // Set fade timers for pause insights
-          newInsights.forEach(ins => {
-            if (ins.tier === "pause") {
-              setTimeout(() => {
-                setInsights(current => current.map(c => c.id === ins.id ? { ...c, faded: true } : c));
-              }, 180000); // 3 minutes
+      onTranscript: (text, speakerNum, isFinal) => {
+        if (isFinal) {
+          // Add to transcript display
+          setTranscript(prev => {
+            const last = prev[prev.length - 1];
+            if (last && last.speakerId === speakerNum) {
+              return [
+                ...prev.slice(0, -1),
+                { ...last, text: last.text + ' ' + text.trim() }
+              ];
             }
+            return [...prev, {
+              id: Math.random().toString(36).substring(7),
+              speakerId: speakerNum,
+              text: text.trim(),
+              isFinal: true
+            }];
           });
+          
+          // Send to analyze API
+          const resolvedSpeaker = (speakerNum === 0) === (speaker0Is === "me") ? 'us' : 'them';
+          fetch('/api/analyze', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              meetingId,
+              newTranscriptSegment: { speaker: resolvedSpeaker, text: text.trim() },
+              isFirstCall: isFirstCallRef.current
+            })
+          })
+          .then(async r => {
+            if (r.status === 429) {
+              setRateLimitCountdown(20);
+              throw new Error("Rate limit exceeded");
+            }
+            return r.json();
+          })
+          .then(data => {
+            console.log('[Analyze] Response:', data)
+            if (data.insights?.length) {
+              const newInsights: InsightWithFade[] = data.insights.map((i: LiveInsight) => ({ ...i, faded: false }));
+              setInsights(prev => [...newInsights, ...prev].slice(0, 10));
+              newInsights.forEach(ins => {
+                if (ins.tier === "pause") {
+                  setTimeout(() => {
+                    setInsights(current => current.map(c => c.id === ins.id ? { ...c, faded: true } : c));
+                  }, 180000);
+                }
+              });
+            }
+            if (data.commitments?.length) setCommitments(data.commitments);
+            isFirstCallRef.current = false;
+          })
+          .catch(err => console.error('[Analyze] Error:', err))
         }
-        if (data.commitments) {
-          setCommitments(data.commitments);
-        }
+      },
+      
+      onError: (error) => {
+        alert(error)
+        setIsListening(false)
+      },
+      
+      onStatusChange: (status) => {
+        setAudioStatus(status)
+        setIsListening(status === 'active')
       }
-    } catch (err) {
-      console.error("Analyze error:", err);
-    }
-  };
+    })
+  }
+
+  const stopListening = () => {
+    captureRef.current?.stop()
+    setIsListening(false)
+  }
 
   const handleQuery = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -180,10 +142,15 @@ export function LiveMonitorPanel() {
 
     setIsQuerying(true);
     try {
+      const currentTranscript = transcript.map(s => {
+        const mapped = s.speakerId === 0 ? (speaker0Is === "me" ? "Me" : "Counterparty") : (speaker0Is === "me" ? "Counterparty" : "Me");
+        return `${mapped}: ${s.text}`;
+      }).join('\n');
+
       const res = await fetch("/api/query", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ meetingId, query })
+        body: JSON.stringify({ meetingId, question: query, transcript: currentTranscript })
       });
       const data = await res.json();
       setQueryResponse(data.answer);
@@ -254,15 +221,15 @@ export function LiveMonitorPanel() {
                   </span>
                 </label>
                 <button 
-                  onClick={isRecording ? stopRecording : startRecording}
-                  disabled={!consentGranted && !isRecording}
+                  onClick={isListening ? stopListening : startListening}
+                  disabled={!consentGranted && !isListening}
                   className={`px-3 py-1 rounded text-xs font-bold uppercase transition-colors ${
-                    isRecording 
+                    isListening 
                       ? "bg-red-500/20 text-red-500 hover:bg-red-500/30" 
                       : (consentGranted ? "bg-green-500/20 text-green-500 hover:bg-green-500/30" : "bg-neutral-800 text-neutral-600 cursor-not-allowed")
                   }`}
                 >
-                  {isRecording ? "Stop Listening" : "Start Listening"}
+                  {isListening ? "Stop Listening" : "Start Listening"}
                 </button>
               </div>
             </div>
@@ -291,10 +258,10 @@ export function LiveMonitorPanel() {
             })}
           </div>
           
-          <div className="p-2 border-t border-neutral-800 text-center text-xs text-neutral-500 bg-neutral-900/50">
-            {isRecording 
-              ? (rateLimitCountdown > 0 ? <span className="text-amber-500 font-bold">Analyze again in {rateLimitCountdown}s...</span> : (wordCountSinceAnalyze < 50 ? "Keep talking — more context needed to analyze..." : "Ready to analyze..."))
-              : (!consentGranted ? "Check consent box to start" : "Microphone off")}
+          <div className="p-2 border-t border-neutral-800 text-center text-xs text-neutral-500 bg-neutral-900/50 flex items-center justify-center gap-4">
+            {audioStatus === 'requesting' && <span className="text-amber-500 font-bold">Requesting permissions...</span>}
+            {audioStatus === 'active' && <span className="text-red-500 font-bold flex items-center gap-2"><span className="h-2 w-2 rounded-full bg-red-500 animate-pulse"></span> Live — capturing both sides</span>}
+            {(audioStatus === 'idle' || audioStatus === 'stopped') && <span>{!consentGranted ? "Check consent box to start" : "Microphone off"}</span>}
           </div>
         </div>
 
@@ -374,12 +341,17 @@ export function LiveMonitorPanel() {
         
         <button 
           onClick={() => { 
-            stopRecording(); 
-            // Assemble full transcript
             const fullTranscript = transcript.map(s => {
               const mapped = s.speakerId === 0 ? (speaker0Is === "me" ? "Me" : "Counterparty") : (speaker0Is === "me" ? "Counterparty" : "Me");
               return `${mapped}: ${s.text}`;
             }).join("\n");
+            
+            if (!fullTranscript || fullTranscript.trim().length < 10) {
+              alert('No transcript recorded yet. Please record some of the meeting first.')
+              return;
+            }
+
+            stopListening();
             
             setRecapData(fullTranscript, commitments);
             router.push("/recap"); 
