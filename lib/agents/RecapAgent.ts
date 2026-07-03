@@ -3,7 +3,7 @@
 // import { createAnthropic } from "@ai-sdk/anthropic";
 
 // [GROQ - TEMPORARY]
-import { openaiWithRetry } from '@/lib/openaiClient'
+import groq, { groqWithRetry } from '@/lib/groqClient'
 import { MeetingRecapSchema, type MeetingRecap } from "@/types/recap";
 import type { MeetingSetup } from "@/types/meeting";
 import type { StrategyBrief } from "@/types/strategy";
@@ -68,8 +68,8 @@ ${fullTranscript}
 Please generate the structured recap now.
 `;
 
-    const response = await openaiWithRetry({
-      model: 'gpt-4o-mini',
+    const response = await groqWithRetry({
+      model: 'llama-3.3-70b-versatile',
       messages: [
         { role: 'system', content: systemPrompt },
         { role: 'user', content: userPrompt }
@@ -83,12 +83,12 @@ Please generate the structured recap now.
     try {
       parsed = JSON.parse(raw);
     } catch(e) {
-      console.error('[OpenAI] JSON parse failed, raw response:', raw);
+      console.error('[GROQ] JSON parse failed, raw response:', raw);
     }
 
     const validated = MeetingRecapSchema.safeParse(parsed);
     if (!validated.success) {
-      console.error('[OpenAI] Zod validation failed:', validated.error);
+      console.error('[GROQ] Zod validation failed:', validated.error);
       return parsed as MeetingRecap; // Fallback
     }
 

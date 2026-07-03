@@ -9,7 +9,7 @@
 // }
 
 // [GROQ - TEMPORARY]
-import { openaiWithRetry } from '@/lib/openaiClient'
+import groq, { groqWithRetry } from '@/lib/groqClient'
 
 import type { MeetingSetup } from "@/types/meeting";
 import type { ResearchSummary } from "@/types/research";
@@ -108,8 +108,8 @@ export class StrategyAgent {
     // const input = toolUseBlock.input as Record<string, unknown>;
 
     // [GROQ - TEMPORARY] JSON mode replaces tool_use, with rate-limit retry
-    const response = await openaiWithRetry({
-      model: 'gpt-4o-mini',
+    const response = await groqWithRetry({
+      model: 'llama-3.3-70b-versatile',
       messages: [
         {
           role: 'system',
@@ -127,7 +127,7 @@ export class StrategyAgent {
     try {
       input = JSON.parse(raw);
     } catch (e) {
-      console.error('[OpenAI] JSON parse failed, raw response:', raw);
+      console.error('[GROQ] JSON parse failed, raw response:', raw);
     }
 
     try {

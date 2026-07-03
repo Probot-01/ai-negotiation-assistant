@@ -9,7 +9,7 @@
 // }
 
 // [GROQ - TEMPORARY]
-import { openaiWithRetry } from '@/lib/openaiClient'
+import groq, { groqWithRetry } from '@/lib/groqClient'
 
 import type { ConversationState } from "./conversationState";
 import { analyzeSentiment } from "@/lib/agents/sentimentAnalyzer";
@@ -149,8 +149,8 @@ Every insight must be traceable to something specific just said or a specific re
     // }
 
     // [GROQ - TEMPORARY] JSON mode with retry
-    const response = await openaiWithRetry({
-      model: 'gpt-4o-mini',
+    const response = await groqWithRetry({
+      model: 'llama-3.3-70b-versatile',
       messages: [
         { role: 'system', content: `${cachedSystemPrompt}\n\nCRITICAL: Respond with ONLY valid JSON. No markdown, no backticks, no explanation. Raw JSON only matching this structure: ${JSON.stringify(GROQ_INSIGHTS_SCHEMA)}` },
         { role: 'user', content: userMessage }
@@ -165,7 +165,7 @@ Every insight must be traceable to something specific just said or a specific re
     try {
       input = JSON.parse(raw);
     } catch(e) {
-      console.error('[OpenAI] JSON parse failed in MonitorAgent:', raw);
+      console.error('[GROQ] JSON parse failed', raw);
     }
 
     if (!Array.isArray(input.insights)) {

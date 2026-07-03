@@ -1,4 +1,4 @@
-import { openaiWithRetry } from '@/lib/openaiClient'
+import groq, { groqWithRetry } from '@/lib/groqClient'
 import { ingestDocument } from '@/lib/rag/retrieve'
 import { MeetingSetup, ResearchSummary } from '@/types/meeting'
 
@@ -89,8 +89,8 @@ export class ResearchAgent {
         .map(s => `SOURCE: ${s.title}\nURL: ${s.url}\nCONTENT: ${s.snippet}`)
         .join('\n---\n')
 
-      const response = await openaiWithRetry({
-        model: 'gpt-4o-mini',
+      const response = await groqWithRetry({
+        model: 'llama-3.3-70b-versatile',
         messages: [
           {
             role: 'system',
@@ -115,11 +115,12 @@ ${setup.meetingTopic}.\n\nSOURCES:\n${sourcesText}`
 
       // Handle both array and object responses
       const parsed = JSON.parse(raw)
-      findings = Array.isArray(parsed) ? parsed : (parsed.findings || parsed.facts || [])
+      const parsedFindings = Array.isArray(parsed) ? parsed : (parsed.findings || [])
+      findings.push(...parsedFindings)
       console.log('[ResearchAgent] Findings extracted:', findings.length)
 
     } catch (err) {
-      console.error('[ResearchAgent] Groq findings extraction failed:', err)
+      console.error('[GROQ] JSON parse failed:', err)
       // Non-fatal — return sources without findings
     }
 

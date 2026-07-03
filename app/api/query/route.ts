@@ -1,4 +1,4 @@
-import { openaiWithRetry } from '@/lib/openaiClient'
+import groq, { groqWithRetry } from '@/lib/groqClient'
 import { retrieveContext } from '@/lib/rag/retrieve'
 
 export async function POST(req: Request) {
@@ -16,8 +16,8 @@ export async function POST(req: Request) {
     console.error('[Query] RAG retrieval failed:', err)
   }
   
-  const response = await openaiWithRetry({
-    model: 'gpt-4o-mini',
+  const response = await groqWithRetry({
+    model: 'llama-3.3-70b-versatile',
     messages: [
       {
         role: 'system',
