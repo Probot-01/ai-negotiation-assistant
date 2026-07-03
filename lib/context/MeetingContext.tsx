@@ -81,8 +81,13 @@ export function MeetingProvider({ children }: { children: React.ReactNode }) {
   const setAnalysisData = (newResearch: ResearchSummary, newStrategy: StrategyBrief) => {
     setResearch(newResearch);
     setStrategy(newStrategy);
-    localStorage.setItem("meetingResearch", JSON.stringify(newResearch));
-    localStorage.setItem("meetingStrategy", JSON.stringify(newStrategy));
+    
+    // Do not cache fallback error strategies so the user isn't permanently locked out
+    const hasError = newStrategy.situationAnalysis?.includes("[ERROR:");
+    if (!hasError) {
+      localStorage.setItem("meetingResearch", JSON.stringify(newResearch));
+      localStorage.setItem("meetingStrategy", JSON.stringify(newStrategy));
+    }
   };
 
   const setRecapData = (transcript: string, newCommitments: Commitment[]) => {

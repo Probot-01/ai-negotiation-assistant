@@ -9,7 +9,7 @@
 // }
 
 // [GROQ - TEMPORARY]
-import groq, { groqWithRetry } from '@/lib/groqClient'
+import { openaiWithRetry } from '@/lib/openaiClient'
 
 import type { MeetingSetup } from "@/types/meeting";
 import type { ResearchSummary, ResearchSource, ResearchFinding } from "@/types/research";
@@ -49,10 +49,9 @@ export class Orchestrator {
     if (onProgress) onProgress('research_complete', undefined, researchSummary);
     if (onProgress) onProgress('strategizing', 'Building your strategy brief...');
 
-    // Pause to avoid hitting Groq's rate limit after the research burst of calls
-    // [ANTHROPIC - RESTORE LATER] Remove this sleep when switching back to Claude
-    console.log('[Orchestrator] Research complete. Pausing 5s before strategy to avoid rate limits...');
-    await new Promise(resolve => setTimeout(resolve, 5000));
+    // Pause briefly before strategy
+    console.log('[Orchestrator] Research complete. Pausing before strategy...');
+    await new Promise(resolve => setTimeout(resolve, 1000));
     console.log('[Orchestrator] Starting strategy agent...');
 
     // 2. Run Strategy Agent
@@ -204,8 +203,8 @@ Note confidence (high/medium/low) based on source quality. Use the 'id' field fr
       required: ["findings", "gaps"]
     };
 
-    const observeResponse = await groqWithRetry({
-      model: 'llama-3.3-70b-versatile',
+    const observeResponse = await openaiWithRetry({
+      model: 'gpt-4o-mini',
       messages: [
         { role: 'system', content: `CRITICAL: Respond with ONLY valid JSON. No markdown, no backticks, no explanation. Raw JSON only matching this structure: ${JSON.stringify(GROQ_SCHEMA)}` },
         { role: 'user', content: observePrompt }

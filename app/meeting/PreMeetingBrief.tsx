@@ -266,6 +266,16 @@ export function PreMeetingBrief() {
               {localStrategy.batnaReminder}
             </div>
           ))}
+
+          {localStrategy.situationAnalysis?.includes("[ERROR:") && (
+            <div className="mt-8 p-4 rounded-lg bg-red-950/30 border border-red-900 text-red-200">
+              <h3 className="font-semibold mb-1">Strategy Generation Failed</h3>
+              <p className="text-sm text-red-400 mb-3">The AI provider was overwhelmed. The strategy was not saved.</p>
+              <button onClick={startStream} className="px-4 py-2 bg-red-900/50 hover:bg-red-900/80 rounded text-sm transition-colors">
+                Retry Generation
+              </button>
+            </div>
+          )}
           
         </div>
       )}

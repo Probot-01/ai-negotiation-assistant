@@ -1,7 +1,7 @@
 // [ANTHROPIC - RESTORE LATER]
 // import Anthropic from "@anthropic-ai/sdk";
 // [GROQ - TEMPORARY]
-import groq, { groqWithRetry } from '@/lib/groqClient'
+import { openaiWithRetry } from '@/lib/openaiClient'
 import type { Commitment } from "@/types/commitment";
 
 export interface Turn {
@@ -81,8 +81,8 @@ Return updated combined summary.`;
       //   .trim();
 
       // [GROQ - TEMPORARY] with retry
-      const response = await groqWithRetry({
-        model: 'llama-3.3-70b-versatile',
+      const response = await openaiWithRetry({
+        model: 'gpt-4o-mini',
         messages: [{ role: 'user', content: prompt }],
         max_tokens: 1000,
         temperature: 0

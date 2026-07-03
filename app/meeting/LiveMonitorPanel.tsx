@@ -169,6 +169,26 @@ export function LiveMonitorPanel() {
     setCommitments(prev => prev.map(c => c.id === id ? { ...c, confirmed: !c.confirmed } : c));
   };
 
+  const handleEndMeeting = () => {
+    const fullTranscript = transcript.map(s => {
+      const mapped = s.speakerId === 0 ? (speaker0Is === "me" ? "Me" : "Counterparty") : (speaker0Is === "me" ? "Counterparty" : "Me");
+      return `${mapped}: ${s.text}`;
+    }).join("\n");
+    
+    console.log('[Meeting] Saving transcript, length:', fullTranscript.length);
+    console.log('[Meeting] Transcript preview:', fullTranscript.substring(0, 200));
+
+    if (!fullTranscript || fullTranscript.trim().length < 10) {
+      alert('No transcript recorded yet. Please record some of the meeting before ending.');
+      return;
+    }
+
+    setRecapData(fullTranscript, commitments);
+    
+    stopListening();
+    router.push("/recap"); 
+  };
+
   if (!meetingId) {
     return <div className="flex-1 flex items-center justify-center text-neutral-500 p-6">No meeting context.</div>;
   }
@@ -340,22 +360,7 @@ export function LiveMonitorPanel() {
         </div>
         
         <button 
-          onClick={() => { 
-            const fullTranscript = transcript.map(s => {
-              const mapped = s.speakerId === 0 ? (speaker0Is === "me" ? "Me" : "Counterparty") : (speaker0Is === "me" ? "Counterparty" : "Me");
-              return `${mapped}: ${s.text}`;
-            }).join("\n");
-            
-            if (!fullTranscript || fullTranscript.trim().length < 10) {
-              alert('No transcript recorded yet. Please record some of the meeting first.')
-              return;
-            }
-
-            stopListening();
-            
-            setRecapData(fullTranscript, commitments);
-            router.push("/recap"); 
-          }}
+          onClick={handleEndMeeting}
           className="w-48 bg-rose-600 hover:bg-rose-500 text-white rounded-xl font-bold transition-colors flex items-center justify-center text-center shadow-lg shadow-rose-900/20"
         >
           End Meeting &<br/>Generate Recap

@@ -25,13 +25,25 @@ export default function RecapPage() {
   const [isDeleting, setIsDeleting] = useState(false);
 
   useEffect(() => {
+    console.log('[Recap Page] meetingId:', meetingId);
+    console.log('[Recap Page] transcript length:', fullTranscript?.length);
+    console.log('[Recap Page] transcript preview:', fullTranscript?.substring(0, 200));
+
     if (!meetingId || !setup) {
+      console.error('[Recap] No meetingId in context');
       router.push("/setup?error=missing_data");
       return;
     }
     
-    if (!fullTranscript || !strategy) {
-      setError("Missing meeting data. Cannot generate recap.");
+    if (!fullTranscript || fullTranscript.trim().length < 10) {
+      console.error('[Recap] Transcript is empty in context');
+      setError("No transcript found. Please record the meeting before generating a recap.");
+      setLoading(false);
+      return;
+    }
+
+    if (!strategy) {
+      setError("Missing meeting data (strategy). Cannot generate recap.");
       setLoading(false);
       return;
     }

@@ -9,7 +9,7 @@
 // }
 
 // [GROQ - TEMPORARY]
-import groq, { groqWithRetry } from '@/lib/groqClient'
+import { openaiWithRetry } from '@/lib/openaiClient'
 
 import type { MeetingSetup } from "@/types/meeting";
 import type { ResearchSummary } from "@/types/research";
@@ -63,8 +63,8 @@ const GROQ_SCHEMA = {
     batnaReminder: { type: "string" }
   },
   required: [
-    "situationAnalysis", "theirLikelyPosition", "theirConstraints", 
-    "ourLeveragePoints", "recommendedStrategy", "suggestedQuestions", 
+    "situationAnalysis", "theirLikelyPosition", "theirConstraints",
+    "ourLeveragePoints", "recommendedStrategy", "suggestedQuestions",
     "redFlags", "batnaReminder"
   ]
 };
@@ -108,12 +108,12 @@ export class StrategyAgent {
     // const input = toolUseBlock.input as Record<string, unknown>;
 
     // [GROQ - TEMPORARY] JSON mode replaces tool_use, with rate-limit retry
-    const response = await groqWithRetry({
-      model: 'llama-3.3-70b-versatile',
+    const response = await openaiWithRetry({
+      model: 'gpt-4o-mini',
       messages: [
-        { 
-          role: 'system', 
-          content: `${STRATEGY_SYSTEM_PROMPT}\n\nCRITICAL: Respond with ONLY valid JSON. No markdown, no backticks, no explanation. Raw JSON only matching this structure: ${JSON.stringify(GROQ_SCHEMA)}` 
+        {
+          role: 'system',
+          content: `${STRATEGY_SYSTEM_PROMPT}\n\nCRITICAL: Respond with ONLY valid JSON. No markdown, no backticks, no explanation. Raw JSON only matching this structure: ${JSON.stringify(GROQ_SCHEMA)}`
         },
         { role: 'user', content: userPrompt }
       ],
@@ -127,12 +127,12 @@ export class StrategyAgent {
     try {
       input = JSON.parse(raw);
     } catch (e) {
-      console.error('[GROQ] JSON parse failed, raw response:', raw);
+      console.error('[OpenAI] JSON parse failed, raw response:', raw);
     }
-    
+
     try {
       require('fs').writeFileSync('scratch/strategy_raw.json', JSON.stringify(input, null, 2));
-    } catch (e) {}
+    } catch (e) { }
 
     // Type coercion to ensure it matches StrategyBrief at runtime.
     return {
