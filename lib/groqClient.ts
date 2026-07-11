@@ -20,7 +20,6 @@ export async function groqWithRetry(
 ): Promise<Groq.Chat.Completions.ChatCompletion> {
   for (let attempt = 1; attempt <= maxRetries; attempt++) {
     try {
-      console.log(`[Groq] Attempt ${attempt}/${maxRetries} for model ${params.model}`);
       const response = await groq.chat.completions.create(params);
       return response as Groq.Chat.Completions.ChatCompletion;
     } catch (error: any) {
@@ -34,7 +33,7 @@ export async function groqWithRetry(
 
       if (isRateLimit && attempt < maxRetries) {
         const waitMs = 5000 * Math.pow(2, attempt - 1); // 5s, 10s, 20s
-        console.log(`[Groq] Rate limited (attempt ${attempt}). Waiting ${waitMs / 1000}s before retry...`);
+        console.warn(`[Groq] Rate limited (attempt ${attempt}), retrying in ${waitMs / 1000}s...`);
         await new Promise(resolve => setTimeout(resolve, waitMs));
         continue;
       }

@@ -40,7 +40,7 @@ export class Orchestrator {
     try {
       const researchAgent = new ResearchAgent();
       researchSummary = await researchAgent.run(setup, meetingId);
-      console.log(`[Orchestrator] Research succeeded: ${researchSummary.sources.length} sources in ${Date.now() - t0}ms`);
+      console.log(`[Orchestrator] Research succeeded in ${Date.now() - t0}ms`);
     } catch (err) {
       console.error(`[Orchestrator] Research agent threw:`, err);
       throw err; // re-throw so the API route sees it
@@ -51,9 +51,7 @@ export class Orchestrator {
 
     // Pause to avoid hitting Groq's rate limit after the research burst of calls
     // [ANTHROPIC - RESTORE LATER] Remove this sleep when switching back to Claude
-    console.log('[Orchestrator] Research complete. Pausing 5s before strategy to avoid rate limits...');
     await new Promise(resolve => setTimeout(resolve, 5000));
-    console.log('[Orchestrator] Starting strategy agent...');
 
     // 2. Run Strategy Agent
     const t2 = Date.now();

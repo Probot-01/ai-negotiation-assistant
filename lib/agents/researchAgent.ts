@@ -4,8 +4,6 @@ import { MeetingSetup, ResearchSummary } from '@/types/meeting'
 
 export class ResearchAgent {
   async run(setup: MeetingSetup, meetingId: string): Promise<ResearchSummary> {
-    console.log('[ResearchAgent] Starting for:', setup.counterpartyCompany)
-
     // Step 1 — Run 3 fixed Tavily searches
     const queries = [
       `${setup.counterpartyCompany} latest news 2024 2025`,
@@ -17,8 +15,6 @@ export class ResearchAgent {
 
     for (const query of queries) {
       try {
-        console.log('[ResearchAgent] Searching:', query)
-
         const res = await fetch('https://api.tavily.com/search', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
@@ -37,7 +33,6 @@ export class ResearchAgent {
         }
 
         const data = await res.json()
-        console.log('[ResearchAgent] Tavily returned', data.results?.length, 'results')
 
         if (data.results) {
           allSources.push(...data.results.map((r: any) => ({
@@ -49,15 +44,13 @@ export class ResearchAgent {
           })))
         }
 
-        // Small delay between searches to avoid rate limits
+        // Small delay between searches to avoid Tavily rate limits
         await new Promise(r => setTimeout(r, 500))
 
       } catch (err) {
         console.error('[ResearchAgent] Search failed for query:', query, err)
       }
     }
-
-    console.log('[ResearchAgent] Total sources collected:', allSources.length)
 
     if (allSources.length === 0) {
       throw new Error('All Tavily searches failed — check TAVILY_API_KEY')
@@ -74,17 +67,14 @@ export class ResearchAgent {
         sourceType: 'research',
         sourceDate: new Date().toISOString()
       })
-      console.log('[ResearchAgent] Ingested into vector store')
     } catch (err) {
       console.error('[ResearchAgent] Ingest failed (non-fatal):', err)
       // Don't throw — research can still work without RAG storage
     }
 
-    // Step 3 — Extract findings with Groq
+    // Step 3 — Extract structured findings with Groq
     let findings = []
     try {
-      console.log('[ResearchAgent] Calling OpenAI for findings extraction...')
-
       const sourcesText = allSources
         .map(s => `SOURCE: ${s.title}\nURL: ${s.url}\nCONTENT: ${s.snippet}`)
         .join('\n---\n')
@@ -111,16 +101,14 @@ ${setup.meetingTopic}.\n\nSOURCES:\n${sourcesText}`
       })
 
       const raw = response.choices[0].message.content || '[]'
-      console.log('[ResearchAgent] Groq raw response:', raw.substring(0, 200))
 
       // Handle both array and object responses
       const parsed = JSON.parse(raw)
       const parsedFindings = Array.isArray(parsed) ? parsed : (parsed.findings || [])
       findings.push(...parsedFindings)
-      console.log('[ResearchAgent] Findings extracted:', findings.length)
 
     } catch (err) {
-      console.error('[GROQ] JSON parse failed:', err)
+      console.error('[ResearchAgent] Findings extraction failed:', err)
       // Non-fatal — return sources without findings
     }
 

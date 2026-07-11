@@ -19,12 +19,6 @@ export async function POST(req: NextRequest) {
       commitments: Commitment[];
     };
 
-    console.log('[Recap] Received:', {
-      meetingId,
-      transcriptLength: fullTranscript?.length,
-      hasStrategy: !!strategy
-    });
-
     if (!meetingId || !setup || !strategy) {
       return NextResponse.json({ error: "Missing required fields" }, { status: 400 });
     }
@@ -61,14 +55,27 @@ FULL TRANSCRIPT:
 ${fullTranscript}
     `.trim();
 
-    await ingestDocument(meetingId, ingestContent, {
-      sourceType: "recap",
-      sourceDate: new Date().toISOString()
-    });
+    try {
+      await ingestDocument(meetingId, ingestContent, {
+        sourceType: "recap",
+        sourceDate: new Date().toISOString()
+      });
+    } catch (dbErr) {
+      console.error("[/api/recap] Failed to ingest recap into ChromaDB (non-fatal):", dbErr);
+    }
 
     return NextResponse.json(recap);
   } catch (error) {
     console.error("[/api/recap] Error:", error);
+    const msg = error instanceof Error ? error.message.toLowerCase() : String(error).toLowerCase();
+    
+    if (msg.includes("rate limit") || msg.includes("429") || msg.includes("413") || msg.includes("overwhelmed")) {
+      return NextResponse.json(
+        { error: "Groq's 12k TPM rate limit was reached. Please wait 60 seconds for the bucket to refill, then try again." }, 
+        { status: 429 }
+      );
+    }
+    
     return NextResponse.json({ error: "Failed to generate recap" }, { status: 500 });
   }
 }

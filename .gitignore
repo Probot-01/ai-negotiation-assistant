@@ -37,4 +37,13 @@ next-env.d.ts
 
 # local databases
 chroma/
-data/
+
+# meeting data — never commit real negotiation data
+data/graphs/*.json
+data/outcomes/*.json
+
+# scratch and test files
+scratch/
+test_openai.js
+scratch-test.js
+strategy_raw.json

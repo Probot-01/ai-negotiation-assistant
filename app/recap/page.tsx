@@ -24,10 +24,45 @@ export default function RecapPage() {
   const [copied, setCopied] = useState(false);
   const [isDeleting, setIsDeleting] = useState(false);
 
+
+
+  const generateRecap = async () => {
+    setLoading(true);
+    setError(null);
+    try {
+      const res = await fetch("/api/recap", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          meetingId,
+          setup,
+          fullTranscript,
+          strategy,
+          commitments: commitments || []
+        })
+      });
+
+      if (!res.ok) {
+        let backendMsg = "Failed to generate recap";
+        try {
+          const errData = await res.json();
+          if (errData.error) backendMsg = errData.error;
+        } catch (e) {}
+        throw new Error(backendMsg);
+      }
+
+      const data = await res.json();
+      setRecap(data);
+    } catch (err) {
+      console.error(err);
+      const errorMsg = err instanceof Error ? err.message : "An error occurred while generating the recap.";
+      setError(errorMsg);
+    } finally {
+      setLoading(false);
+    }
+  };
+
   useEffect(() => {
-    console.log('[Recap Page] meetingId:', meetingId);
-    console.log('[Recap Page] transcript length:', fullTranscript?.length);
-    console.log('[Recap Page] transcript preview:', fullTranscript?.substring(0, 200));
 
     if (!meetingId || !setup) {
       console.error('[Recap] No meetingId in context');
@@ -48,35 +83,8 @@ export default function RecapPage() {
       return;
     }
 
-    const generateRecap = async () => {
-      try {
-        const res = await fetch("/api/recap", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({
-            meetingId,
-            setup,
-            fullTranscript,
-            strategy,
-            commitments: commitments || []
-          })
-        });
-
-        if (!res.ok) {
-          throw new Error("Failed to generate recap");
-        }
-
-        const data = await res.json();
-        setRecap(data);
-      } catch (err) {
-        console.error(err);
-        setError("An error occurred while generating the recap.");
-      } finally {
-        setLoading(false);
-      }
-    };
-
     generateRecap();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [meetingId, setup, fullTranscript, strategy, commitments]);
 
   const handleCopyEmail = () => {
@@ -170,10 +178,23 @@ ${recap.nextSteps.map(s => `- ${s}`).join("\n")}
   if (error || !recap || !setup) {
     return (
       <div className="flex h-screen items-center justify-center bg-neutral-950 text-white">
-        <div className="bg-red-900/20 border border-red-500 p-6 rounded-xl max-w-md text-center">
-          <h2 className="text-xl font-bold text-red-500 mb-2">Error</h2>
-          <p className="text-red-200">{error || "Something went wrong"}</p>
-          <button onClick={() => { clearMeetingData(); router.push("/setup"); }} className="mt-4 bg-red-600 px-4 py-2 rounded font-bold">Start Over</button>
+        <div className="bg-red-950/50 border border-red-900 rounded-xl p-8 max-w-md w-full text-center">
+          <h2 className="text-xl font-bold text-red-500 mb-4">Error</h2>
+          <p className="text-red-200 mb-6">{error || "Something went wrong"}</p>
+          <div className="flex gap-4 justify-center">
+            <button 
+              onClick={generateRecap}
+              className="px-6 py-3 bg-red-600 hover:bg-red-700 text-white font-medium rounded transition-colors"
+            >
+              Retry
+            </button>
+            <button 
+              onClick={() => { clearMeetingData(); router.push("/setup"); }}
+              className="px-6 py-3 bg-neutral-800 hover:bg-neutral-700 text-white font-medium rounded transition-colors"
+            >
+              Start Over
+            </button>
+          </div>
         </div>
       </div>
     );

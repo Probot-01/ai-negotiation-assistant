@@ -1,0 +1,3 @@
+# Graph data is stored here (JSON file-based knowledge graph)
+# These files are excluded from version control via .gitignore
+# See: lib/db/knowledgeGraph.ts

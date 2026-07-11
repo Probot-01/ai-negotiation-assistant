@@ -3,7 +3,6 @@ import { retrieveContext } from '@/lib/rag/retrieve'
 
 export async function POST(req: Request) {
   const { meetingId, question, transcript } = await req.json()
-  console.log('[Query] Using meetingId:', meetingId)
   
   // Get relevant context from RAG
   let ragContext = ''

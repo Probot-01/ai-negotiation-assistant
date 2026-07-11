@@ -52,18 +52,30 @@ CRITICAL: whatWorked and whatToImprove must explicitly reference the ORIGINAL st
 
 CRITICAL: Respond with ONLY valid JSON. No markdown, no backticks, no explanation. Raw JSON only matching this structure: ${JSON.stringify(GROQ_RECAP_SCHEMA)}`;
 
+    // [GROQ TPM LIMIT] Free tier = 12k tokens/min. 
+    // Truncate to ensure the prompt fits within the tiny remaining quota after strategy generation.
+    const truncatedStrategy = {
+      outcome: strategy.recommendedStrategy?.slice(0, 500),
+      redFlags: strategy.redFlags?.slice(0, 3)
+    };
+    
+    // Keep only the most recent part of the transcript (e.g. the last ~1000 words)
+    const truncatedTranscript = fullTranscript.length > 5000 
+      ? "...[truncated]..." + fullTranscript.slice(-5000) 
+      : fullTranscript;
+
     const userPrompt = `
-ORIGINAL STRATEGY:
-${JSON.stringify(strategy, null, 2)}
+ORIGINAL STRATEGY SUMMARY:
+${JSON.stringify(truncatedStrategy, null, 2)}
 
 PRE-MEETING SETUP:
 ${JSON.stringify(setup, null, 2)}
 
-EXTRACTED COMMITMENTS (Review and refine these, separating them into commitmentsUs and commitmentsThem):
-${JSON.stringify(commitments, null, 2)}
+EXTRACTED COMMITMENTS:
+${JSON.stringify(commitments || [], null, 2)}
 
-FULL TRANSCRIPT:
-${fullTranscript}
+FULL TRANSCRIPT (Truncated):
+${truncatedTranscript}
 
 Please generate the structured recap now.
 `;

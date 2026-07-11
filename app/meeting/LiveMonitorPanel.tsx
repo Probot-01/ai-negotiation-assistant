@@ -100,7 +100,6 @@ export function LiveMonitorPanel() {
             return r.json();
           })
           .then(data => {
-            console.log('[Analyze] Response:', data)
             if (data.insights?.length) {
               const newInsights: InsightWithFade[] = data.insights.map((i: LiveInsight) => ({ ...i, faded: false }));
               setInsights(prev => [...newInsights, ...prev].slice(0, 10));
@@ -175,9 +174,6 @@ export function LiveMonitorPanel() {
       return `${mapped}: ${s.text}`;
     }).join("\n");
     
-    console.log('[Meeting] Saving transcript, length:', fullTranscript.length);
-    console.log('[Meeting] Transcript preview:', fullTranscript.substring(0, 200));
-
     if (!fullTranscript || fullTranscript.trim().length < 10) {
       alert('No transcript recorded yet. Please record some of the meeting before ending.');
       return;

@@ -1,0 +1,3 @@
+# Meeting outcome records are stored here (JSON)
+# These files are excluded from version control via .gitignore
+# See: app/api/outcome/route.ts
