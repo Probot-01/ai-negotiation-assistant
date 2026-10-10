@@ -5,6 +5,7 @@ import type { MeetingSetup } from "@/types/meeting";
 import type { ResearchSummary } from "@/types/research";
 import type { StrategyBrief } from "@/types/strategy";
 import type { Commitment } from "@/types/commitment";
+import { clearLiveSnapshots } from "@/lib/context/liveSnapshot";
 
 interface MeetingContextType {
   meetingId: string | null;
@@ -76,6 +77,7 @@ export function MeetingProvider({ children }: { children: React.ReactNode }) {
     localStorage.removeItem("meetingStrategy");
     localStorage.removeItem("meetingTranscript");
     localStorage.removeItem("meetingCommitments");
+    clearLiveSnapshots();
   };
 
   const setAnalysisData = (newResearch: ResearchSummary, newStrategy: StrategyBrief) => {
@@ -110,6 +112,7 @@ export function MeetingProvider({ children }: { children: React.ReactNode }) {
     localStorage.removeItem("meetingStrategy");
     localStorage.removeItem("meetingTranscript");
     localStorage.removeItem("meetingCommitments");
+    clearLiveSnapshots();
   };
 
   if (!isInitialized) {

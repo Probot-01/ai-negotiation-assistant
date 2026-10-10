@@ -1,161 +1,210 @@
 'use client'
 
+import { DeepgramStream, type DeepgramResult } from './deepgramStream'
+import { EchoFilter } from './echoFilter'
+import { PCM_CAPTURE_WORKLET, floatChannelsToInt16 } from './pcm'
+
+/**
+ * two-channel: the mic (you) and the shared tab (them) go to Deepgram as separate channels,
+ *   so who said what comes from the channel, not from guessing voices. speakerNum 0 = you, 1 = them.
+ * mic-only: no tab audio (in-person meeting, or tab shared without audio). One channel, and
+ *   Deepgram tells speakers apart by voice; speakerNum is its diarized speaker number.
+ */
+export type CaptureMode = 'two-channel' | 'mic-only'
+export type CaptureStatus = 'idle' | 'requesting' | 'active' | 'reconnecting' | 'stopped'
+
 export interface AudioCaptureOptions {
+  /** Fetches a fresh short-lived Deepgram key. Called again on every reconnect. */
+  getDeepgramKey: () => Promise<string>
   onTranscript: (text: string, speakerNum: number, isFinal: boolean) => void
   onError: (error: string) => void
-  onStatusChange: (status: 'idle' | 'requesting' | 'active' | 'stopped') => void
-  deepgramApiKey: string
+  onStatusChange: (status: CaptureStatus) => void
+  onModeChange?: (mode: CaptureMode) => void
+  /** Non-fatal information for the user (fallback to mic only, tab sharing stopped, ...). */
+  onNotice?: (message: string) => void
+  /** A natural pause in the conversation: a good moment to surface non-urgent tips. */
+  onPause?: () => void
+}
+
+const SAMPLE_RATE = 16000
+/** ~100 ms of audio per message to Deepgram. */
+const BLOCK_FRAMES = 1600
+
+export function deepgramParams(mode: CaptureMode, sampleRate: number): Record<string, string> {
+  return {
+    model: 'nova-2',
+    language: 'en-IN',
+    punctuate: 'true',
+    smart_format: 'true',
+    // In two-channel mode diarization still separates several people on the tab side.
+    diarize: 'true',
+    interim_results: 'true',
+    utterance_end_ms: '1000',
+    endpointing: '300',
+    vad_events: 'true',
+    encoding: 'linear16',
+    sample_rate: String(sampleRate),
+    channels: mode === 'two-channel' ? '2' : '1',
+    multichannel: mode === 'two-channel' ? 'true' : 'false',
+  }
+}
+
+/** Maps a Deepgram result to the speaker number the live panel uses. */
+export function speakerFor(mode: CaptureMode, result: Pick<DeepgramResult, 'channel' | 'speaker'>): number {
+  return mode === 'two-channel' ? (result.channel === 0 ? 0 : 1) : result.speaker
 }
 
 export class AudioCapture {
   private micStream: MediaStream | null = null
-  private systemStream: MediaStream | null = null
+  private tabStream: MediaStream | null = null
   private audioContext: AudioContext | null = null
-  private websocket: WebSocket | null = null
-  private processor: ScriptProcessorNode | null = null
+  private workletNode: AudioWorkletNode | null = null
+  private stream: DeepgramStream | null = null
+  private workletUrl: string | null = null
+  private stopped = false
 
   async start(options: AudioCaptureOptions) {
+    this.stopped = false
     options.onStatusChange('requesting')
 
     try {
-      // Capture microphone (user's voice)
+      // Your voice. Echo cancellation keeps the call's audio out of the mic where the browser can.
       this.micStream = await navigator.mediaDevices.getUserMedia({
-        audio: {
-          echoCancellation: true,
-          noiseSuppression: true,
-          sampleRate: 16000
-        },
-        video: false
+        audio: { echoCancellation: true, noiseSuppression: true, channelCount: 1 },
+        video: false,
       })
-
-      // Capture system audio (other person's voice)
-      // This prompts user to share a tab/window/screen
-      // Tell user: "Select the tab where the meeting is running 
-      // and make sure 'Share tab audio' is checked"
-      this.systemStream = await navigator.mediaDevices.getDisplayMedia({
-        video: true,  // required by browser but we discard it
-        audio: {
-          echoCancellation: false,
-          noiseSuppression: false,
-          sampleRate: 16000
-        }
-      })
-
-      // Mix both streams using Web Audio API
-      this.audioContext = new AudioContext({ sampleRate: 16000 })
-      
-      const micSource = this.audioContext.createMediaStreamSource(this.micStream)
-      const systemSource = this.audioContext.createMediaStreamSource(this.systemStream)
-      const destination = this.audioContext.createMediaStreamDestination()
-      
-      micSource.connect(destination)
-      systemSource.connect(destination)
-
-      // Connect to Deepgram via WebSocket
-      this.websocket = new WebSocket(
-        'wss://api.deepgram.com/v1/listen?' + new URLSearchParams({
-          model: 'nova-2',
-          language: 'en-IN',  // Indian English — better for this use case
-          punctuate: 'true',
-          diarize: 'true',    // speaker separation
-          diarize_version: '2021-07-14.0',
-          interim_results: 'true',
-          utterance_end_ms: '1000',
-          endpointing: '300',
-          vad_events: 'true',
-          no_delay: 'true',
-          encoding: 'linear16',
-          sample_rate: '16000',
-          channels: '1'
-        }),
-        ['token', options.deepgramApiKey]
-      )
-
-      this.websocket.onopen = () => {
-        console.log('[Deepgram] WebSocket connected')
-        options.onStatusChange('active')
-        
-        // Stream audio to Deepgram
-        this.processor = this.audioContext!.createScriptProcessor(4096, 1, 1)
-        const mixedSource = this.audioContext!.createMediaStreamSource(
-          destination.stream
-        )
-        
-        mixedSource.connect(this.processor)
-        this.processor.connect(this.audioContext!.destination)
-        
-        this.processor.onaudioprocess = (e) => {
-          if (this.websocket?.readyState === WebSocket.OPEN) {
-            // Convert float32 to int16 for Deepgram
-            const float32 = e.inputBuffer.getChannelData(0)
-            const int16 = new Int16Array(float32.length)
-            for (let i = 0; i < float32.length; i++) {
-              int16[i] = Math.max(-32768, Math.min(32767, float32[i] * 32768))
-            }
-            this.websocket.send(int16.buffer)
-          }
-        }
-      }
-
-      this.websocket.onmessage = (event) => {
-        try {
-          const data = JSON.parse(event.data)
-          
-          if (data.type === 'Results') {
-            const transcript = data.channel?.alternatives?.[0]?.transcript
-            const isFinal = data.is_final
-            const words = data.channel?.alternatives?.[0]?.words || []
-            
-            if (!isFinal || !transcript?.trim()) return
-            
-            const speakerNum = words[0]?.speaker ?? 0
-            options.onTranscript(transcript.trim(), speakerNum, true)
-          }
-          
-          if (data.type === 'UtteranceEnd') {
-            console.log('[Deepgram] Utterance ended — natural pause detected')
-          }
-        } catch (err) {
-          console.error('[Deepgram] Parse error:', err)
-        }
-      }
-
-      this.websocket.onerror = (err) => {
-        console.error('[Deepgram] WebSocket error:', err)
-        options.onError('Deepgram connection failed. Check your API key.')
-      }
-
-      this.websocket.onclose = () => {
-        console.log('[Deepgram] WebSocket closed')
+      this.micStream.getAudioTracks()[0]?.addEventListener('ended', () => {
+        if (this.stopped) return
+        options.onError('The microphone was disconnected. Transcription stopped.')
+        this.stop()
         options.onStatusChange('stopped')
+      })
+
+      // Their voice: the tab or window running the call. Optional, so in-person meetings work too.
+      this.tabStream = await this.requestTabAudio(options)
+      const mode: CaptureMode = this.tabStream ? 'two-channel' : 'mic-only'
+      options.onModeChange?.(mode)
+
+      this.audioContext = new AudioContext({ sampleRate: SAMPLE_RATE })
+      if (!this.audioContext.audioWorklet) {
+        throw new Error('This browser does not support AudioWorklet. Use a recent Chrome or Edge.')
+      }
+      this.workletUrl = URL.createObjectURL(new Blob([PCM_CAPTURE_WORKLET], { type: 'application/javascript' }))
+      await this.audioContext.audioWorklet.addModule(this.workletUrl)
+
+      const channels = mode === 'two-channel' ? 2 : 1
+      this.workletNode = new AudioWorkletNode(this.audioContext, 'pcm-capture', {
+        numberOfInputs: 1,
+        numberOfOutputs: 1,
+        channelCount: channels,
+        channelCountMode: 'explicit',
+        channelInterpretation: 'discrete',
+        processorOptions: { channels, blockFrames: BLOCK_FRAMES },
+      })
+
+      const micSource = this.audioContext.createMediaStreamSource(this.micStream)
+      if (this.tabStream) {
+        const merger = this.audioContext.createChannelMerger(2)
+        micSource.connect(merger, 0, 0)
+        this.audioContext.createMediaStreamSource(this.tabStream).connect(merger, 0, 1)
+        merger.connect(this.workletNode)
+      } else {
+        micSource.connect(this.workletNode)
+      }
+      // A silent route to the speakers keeps the browser pulling audio through the worklet.
+      const mute = this.audioContext.createGain()
+      mute.gain.value = 0
+      this.workletNode.connect(mute).connect(this.audioContext.destination)
+
+      const echo = new EchoFilter()
+      this.stream = new DeepgramStream({
+        getKey: options.getDeepgramKey,
+        params: deepgramParams(mode, this.audioContext.sampleRate),
+        onResult: (result) => {
+          const speakerNum = speakerFor(mode, result)
+          if (result.isFinal && mode === 'two-channel') {
+            const now = Date.now()
+            if (result.channel === 1) echo.addRemote(result.text, now)
+            else if (echo.isEcho(result.text, now)) {
+              // Their words leaking into your mic: clear the interim line, don't add a duplicate.
+              options.onTranscript('', speakerNum, true)
+              return
+            }
+          }
+          options.onTranscript(result.text, speakerNum, result.isFinal)
+        },
+        onUtteranceEnd: () => options.onPause?.(),
+        onStateChange: (state) => {
+          if (state === 'open') options.onStatusChange('active')
+          else if (state === 'reconnecting') options.onStatusChange('reconnecting')
+          else if (state === 'connecting') options.onStatusChange('requesting')
+          else options.onStatusChange('stopped')
+        },
+        onFatal: (message) => {
+          options.onError(message)
+          this.stop()
+          options.onStatusChange('stopped')
+        },
+      })
+
+      this.workletNode.port.onmessage = (e: MessageEvent<Float32Array[]>) => {
+        this.stream?.send(floatChannelsToInt16(e.data).buffer as ArrayBuffer)
       }
 
-    } catch (err: any) {
+      await this.stream.start()
+    } catch (err) {
       console.error('[AudioCapture] Error:', err)
-      
-      if (err.name === 'NotAllowedError') {
-        options.onError(
-          'Microphone or screen share permission denied. ' +
-          'Please allow both and try again.'
-        )
+      this.stop()
+      if (err instanceof Error && err.name === 'NotAllowedError') {
+        options.onError('Microphone permission was denied. Allow it in the browser and try again.')
       } else {
-        options.onError(err.message || 'Audio capture failed')
+        options.onError((err instanceof Error && err.message) || 'Audio capture failed')
       }
       options.onStatusChange('idle')
     }
   }
 
+  /** Asks to share the call's tab. Returns null (mic-only) if the user cancels or shares no audio. */
+  private async requestTabAudio(options: AudioCaptureOptions): Promise<MediaStream | null> {
+    let stream: MediaStream
+    try {
+      stream = await navigator.mediaDevices.getDisplayMedia({
+        video: true, // browsers require video to offer tab audio; it is stopped right away
+        audio: { echoCancellation: false, noiseSuppression: false, autoGainControl: false },
+      })
+    } catch {
+      options.onNotice?.("No tab shared, so only your microphone is recorded. Speakers are told apart by voice.")
+      return null
+    }
+    // The video is never used; stop it so the browser isn't encoding the screen all meeting.
+    stream.getVideoTracks().forEach(t => t.stop())
+    const audio = stream.getAudioTracks()[0]
+    if (!audio) {
+      options.onNotice?.('The shared tab had no audio ("Share tab audio" was off), so only your microphone is recorded.')
+      return null
+    }
+    audio.addEventListener('ended', () => {
+      if (this.stopped) return
+      options.onNotice?.("Tab sharing stopped, so the other side isn't being captured. Stop and start listening to share again.")
+    })
+    return stream
+  }
+
   stop() {
-    this.processor?.disconnect()
-    this.websocket?.close()
+    this.stopped = true
+    this.stream?.stop()
+    if (this.workletNode) this.workletNode.port.onmessage = null
+    this.workletNode?.disconnect()
     this.micStream?.getTracks().forEach(t => t.stop())
-    this.systemStream?.getTracks().forEach(t => t.stop())
-    this.audioContext?.close()
-    
-    this.processor = null
-    this.websocket = null
+    this.tabStream?.getTracks().forEach(t => t.stop())
+    void this.audioContext?.close().catch(() => {})
+    if (this.workletUrl) URL.revokeObjectURL(this.workletUrl)
+
+    this.stream = null
+    this.workletNode = null
     this.micStream = null
-    this.systemStream = null
+    this.tabStream = null
     this.audioContext = null
+    this.workletUrl = null
   }
 }

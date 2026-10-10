@@ -1,0 +1,202 @@
+/**
+ * lib/audio/deepgramStream.ts
+ *
+ * One live Deepgram connection that survives network blips: KeepAlive during silence,
+ * automatic reconnect with a fresh temporary key and backoff, and audio buffered while
+ * reconnecting so nothing said during the gap is lost. Browser-agnostic so it can be tested
+ * with a fake socket.
+ */
+
+export interface WebSocketLike {
+  readyState: number;
+  send(data: string | ArrayBufferLike | ArrayBufferView): void;
+  close(code?: number, reason?: string): void;
+  onopen: ((ev: unknown) => void) | null;
+  onmessage: ((ev: { data: unknown }) => void) | null;
+  onerror: ((ev: unknown) => void) | null;
+  onclose: ((ev: { code?: number; reason?: string }) => void) | null;
+}
+
+export interface DeepgramResult {
+  text: string;
+  /** Audio channel the words came from (0 when sending one channel). */
+  channel: number;
+  /** Diarized speaker within that channel. */
+  speaker: number;
+  isFinal: boolean;
+}
+
+export type StreamState = "connecting" | "open" | "reconnecting" | "closed";
+
+export interface DeepgramStreamOptions {
+  /** Returns a fresh short-lived key; called for every (re)connect. */
+  getKey: () => Promise<string>;
+  /** Query parameters for wss://api.deepgram.com/v1/listen. */
+  params: Record<string, string>;
+  onResult: (result: DeepgramResult) => void;
+  /** Deepgram heard a natural pause (UtteranceEnd) on this channel. */
+  onUtteranceEnd?: (channel: number) => void;
+  onStateChange: (state: StreamState) => void;
+  /** The connection could not be (re)established; the stream has stopped. */
+  onFatal: (message: string) => void;
+  createSocket?: (url: string, protocols: string[]) => WebSocketLike;
+  /** Reconnect attempts after a drop before giving up. */
+  maxReconnectAttempts?: number;
+  keepAliveMs?: number;
+  /** Audio kept while disconnected; the oldest is dropped past this. ~60 s of 2-channel 16 kHz audio. */
+  maxBufferBytes?: number;
+  backoffMs?: (attempt: number) => number;
+}
+
+const OPEN = 1;
+const DEFAULT_BACKOFF = (attempt: number) => Math.min(1000 * 2 ** (attempt - 1), 8000);
+
+export class DeepgramStream {
+  private ws: WebSocketLike | null = null;
+  private buffer: ArrayBuffer[] = [];
+  private bufferedBytes = 0;
+  private attempts = 0;
+  private everOpened = false;
+  private stopped = false;
+  private keepAliveTimer: ReturnType<typeof setInterval> | null = null;
+  private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+
+  constructor(private readonly opts: DeepgramStreamOptions) {}
+
+  start(): Promise<void> {
+    this.stopped = false;
+    return this.connect();
+  }
+
+  /** Sends audio now, or buffers it while the connection is down. */
+  send(chunk: ArrayBuffer): void {
+    if (this.stopped) return;
+    if (this.ws && this.ws.readyState === OPEN) {
+      this.ws.send(chunk);
+      return;
+    }
+    this.buffer.push(chunk);
+    this.bufferedBytes += chunk.byteLength;
+    const max = this.opts.maxBufferBytes ?? 4_000_000;
+    while (this.bufferedBytes > max && this.buffer.length > 1) {
+      this.bufferedBytes -= this.buffer.shift()!.byteLength;
+    }
+  }
+
+  stop(): void {
+    this.stopped = true;
+    this.clearTimers();
+    const ws = this.ws;
+    this.ws = null;
+    this.buffer = [];
+    this.bufferedBytes = 0;
+    if (ws) {
+      try {
+        // Ask Deepgram to finalize what it has before closing.
+        if (ws.readyState === OPEN) ws.send(JSON.stringify({ type: "CloseStream" }));
+        ws.close(1000, "client stop");
+      } catch {
+        /* already closed */
+      }
+    }
+    this.opts.onStateChange("closed");
+  }
+
+  private async connect(): Promise<void> {
+    if (this.stopped) return;
+    this.opts.onStateChange(this.attempts === 0 && !this.everOpened ? "connecting" : "reconnecting");
+
+    let key: string;
+    try {
+      key = await this.opts.getKey();
+    } catch {
+      this.scheduleReconnect();
+      return;
+    }
+    if (this.stopped) return;
+
+    const url = "wss://api.deepgram.com/v1/listen?" + new URLSearchParams(this.opts.params).toString();
+    const create = this.opts.createSocket ?? ((u, p) => new WebSocket(u, p) as unknown as WebSocketLike);
+    const ws = create(url, ["token", key]);
+    this.ws = ws;
+
+    ws.onopen = () => {
+      if (this.ws !== ws) return;
+      this.attempts = 0;
+      this.everOpened = true;
+      this.opts.onStateChange("open");
+      // Send what was said while disconnected, oldest first.
+      for (const chunk of this.buffer) ws.send(chunk);
+      this.buffer = [];
+      this.bufferedBytes = 0;
+      this.startKeepAlive(ws);
+    };
+
+    ws.onmessage = (ev) => {
+      if (typeof ev.data !== "string") return;
+      try {
+        const data = JSON.parse(ev.data);
+        if (data.type === "UtteranceEnd") {
+          this.opts.onUtteranceEnd?.(Array.isArray(data.channel) ? Number(data.channel[0]) || 0 : 0);
+          return;
+        }
+        if (data.type !== "Results") return;
+        const alt = data.channel?.alternatives?.[0];
+        const text = typeof alt?.transcript === "string" ? alt.transcript.trim() : "";
+        const channel = Array.isArray(data.channel_index) ? Number(data.channel_index[0]) || 0 : 0;
+        const speaker = Number(alt?.words?.[0]?.speaker) || 0;
+        this.opts.onResult({ text, channel, speaker, isFinal: Boolean(data.is_final) });
+      } catch (err) {
+        console.error("[Deepgram] Parse error:", err);
+      }
+    };
+
+    ws.onerror = () => {
+      // onclose always follows; reconnecting is handled there.
+    };
+
+    ws.onclose = () => {
+      if (this.ws !== ws) return;
+      this.ws = null;
+      this.clearTimers();
+      if (this.stopped) return;
+      this.scheduleReconnect();
+    };
+  }
+
+  private scheduleReconnect(): void {
+    if (this.stopped) return;
+    this.attempts++;
+    // A connection that never opened is most likely a bad key or blocked network: fail fast.
+    const max = this.everOpened ? this.opts.maxReconnectAttempts ?? 6 : 2;
+    if (this.attempts > max) {
+      this.stop();
+      this.opts.onFatal(
+        this.everOpened
+          ? "Lost the connection to the transcription service and couldn't reconnect."
+          : "Couldn't connect to the transcription service. Check the Deepgram key and your network."
+      );
+      return;
+    }
+    this.opts.onStateChange("reconnecting");
+    const delay = (this.opts.backoffMs ?? DEFAULT_BACKOFF)(this.attempts);
+    this.reconnectTimer = setTimeout(() => {
+      this.reconnectTimer = null;
+      void this.connect();
+    }, delay);
+  }
+
+  private startKeepAlive(ws: WebSocketLike): void {
+    // Deepgram closes a stream after ~10 s without data; KeepAlive covers muted or silent stretches.
+    this.keepAliveTimer = setInterval(() => {
+      if (ws.readyState === OPEN) ws.send(JSON.stringify({ type: "KeepAlive" }));
+    }, this.opts.keepAliveMs ?? 8000);
+  }
+
+  private clearTimers(): void {
+    if (this.keepAliveTimer) clearInterval(this.keepAliveTimer);
+    if (this.reconnectTimer) clearTimeout(this.reconnectTimer);
+    this.keepAliveTimer = null;
+    this.reconnectTimer = null;
+  }
+}

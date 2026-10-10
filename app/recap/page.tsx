@@ -5,6 +5,9 @@ import { useMeeting } from "@/lib/context/MeetingContext";
 import { useRouter } from "next/navigation";
 import type { MeetingRecap } from "@/types/recap";
 import { ErrorBoundary } from "@/components/ErrorBoundary";
+import { DeleteMeetingDataButton } from "@/components/privacy/DeleteMeetingDataButton";
+import { CoachingScoreCard } from "./CoachingScoreCard";
+import { buildActionItemsIcs, type DatedItem } from "@/lib/recap/ics";
 
 export default function RecapPage() {
   const { meetingId, setup, fullTranscript, strategy, commitments, clearMeetingData } = useMeeting();
@@ -20,9 +23,9 @@ export default function RecapPage() {
   const [whatToImprove, setWhatToImprove] = useState("");
   const [outcomeSubmitting, setOutcomeSubmitting] = useState(false);
   const [outcomeSubmitted, setOutcomeSubmitted] = useState(false);
+  const [allowTraining, setAllowTraining] = useState(false);
 
   const [copied, setCopied] = useState(false);
-  const [isDeleting, setIsDeleting] = useState(false);
 
 
 
@@ -38,7 +41,9 @@ export default function RecapPage() {
           setup,
           fullTranscript,
           strategy,
-          commitments: commitments || []
+          commitments: commitments || [],
+          // Local date, so "by Friday" resolves in the user's time zone.
+          meetingDate: new Date().toLocaleDateString("en-CA"),
         })
       });
 
@@ -47,7 +52,7 @@ export default function RecapPage() {
         try {
           const errData = await res.json();
           if (errData.error) backendMsg = errData.error;
-        } catch (e) {}
+        } catch {}
         throw new Error(backendMsg);
       }
 
@@ -127,6 +132,21 @@ ${recap.nextSteps.map(s => `- ${s}`).join("\n")}
     URL.revokeObjectURL(url);
   };
 
+  const datedItems: DatedItem[] = (recap?.actionItems ?? [])
+    .filter(a => a.dueDate)
+    .map(a => ({ task: a.task, owner: a.owner, dueDate: a.dueDate! }));
+
+  const handleCalendarDownload = () => {
+    if (datedItems.length === 0) return;
+    const ics = buildActionItemsIcs(datedItems, `${setup?.meetingTopic ?? "Meeting"} with ${setup?.counterpartyCompany ?? "counterparty"}`);
+    const url = URL.createObjectURL(new Blob([ics], { type: "text/calendar" }));
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = `follow-ups_${new Date().toISOString().split("T")[0]}.ics`;
+    a.click();
+    URL.revokeObjectURL(url);
+  };
+
   const handleOutcomeSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!achievedGoal || !meetingId) return;
@@ -136,7 +156,7 @@ ${recap.nextSteps.map(s => `- ${s}`).join("\n")}
       await fetch("/api/outcome", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ meetingId, achievedGoal, finalOutcome, whatToImprove, setup, strategy, recap })
+        body: JSON.stringify({ meetingId, achievedGoal, finalOutcome, whatToImprove, setup, strategy, recap, allowTraining })
       });
       setOutcomeSubmitted(true);
     } catch (err) {
@@ -222,6 +242,11 @@ ${recap.nextSteps.map(s => `- ${s}`).join("\n")}
       </header>
 
       <main className="max-w-6xl mx-auto p-8 space-y-8">
+        {recap.coachingScore && (
+          <ErrorBoundary fallbackMessage="Failed to load the coaching score.">
+            <CoachingScoreCard score={recap.coachingScore} />
+          </ErrorBoundary>
+        )}
         
         {/* Grid: Commitments, Action Items, Key Moments */}
         <div className="grid grid-cols-1 md:grid-cols-2 gap-8">
@@ -267,7 +292,18 @@ ${recap.nextSteps.map(s => `- ${s}`).join("\n")}
             {/* Action Items */}
             <ErrorBoundary fallbackMessage="Failed to load action items.">
               <div className="border border-neutral-800 bg-neutral-900/50 rounded-xl p-5 shadow-lg">
-                <h3 className="text-neutral-300 font-bold mb-4 uppercase tracking-wide text-sm">Action Items</h3>
+                <div className="flex flex-wrap items-center justify-between gap-2 mb-4">
+                  <h3 className="text-neutral-300 font-bold uppercase tracking-wide text-sm">Action Items</h3>
+                  {datedItems.length > 0 && (
+                    <button
+                      type="button"
+                      onClick={handleCalendarDownload}
+                      className="text-xs px-3 py-1 rounded bg-neutral-800 text-neutral-200 hover:bg-neutral-700"
+                    >
+                      Add {datedItems.length} to calendar
+                    </button>
+                  )}
+                </div>
                 {recap.actionItems.length > 0 ? (
                   <div className="overflow-x-auto">
                     <table className="w-full text-sm text-left">
@@ -377,7 +413,7 @@ ${recap.nextSteps.map(s => `- ${s}`).join("\n")}
 
           {outcomeSubmitted ? (
             <div className="bg-blue-900/20 text-blue-300 p-6 rounded-lg text-center font-medium border border-blue-800/50">
-              Thank you! Your outcome has been logged and will improve your next strategy brief.
+              Thank you! Your outcome has been saved{allowTraining ? " and will help improve future recommendations" : ""}.
             </div>
           ) : (
             <form onSubmit={handleOutcomeSubmit} className="space-y-6">
@@ -413,6 +449,14 @@ ${recap.nextSteps.map(s => `- ${s}`).join("\n")}
                 />
               </div>
 
+              <label className="flex items-start gap-2 text-sm text-neutral-300 cursor-pointer">
+                <input type="checkbox" checked={allowTraining} onChange={e => setAllowTraining(e.target.checked)} className="mt-0.5 accent-blue-500" />
+                <span>
+                  Use this outcome to improve future recommendations. It includes your setup, strategy and recap.{" "}
+                  <span className="text-neutral-500">Optional; without it the outcome is only kept with this meeting.</span>
+                </span>
+              </label>
+
               <div className="flex justify-end pt-2">
                 <button type="submit" disabled={!achievedGoal || outcomeSubmitting} className="bg-blue-600 hover:bg-blue-500 disabled:opacity-50 text-white font-bold py-3 px-8 rounded-lg transition-colors">
                   {outcomeSubmitting ? "Saving..." : "Save Outcome"}
@@ -439,26 +483,18 @@ ${recap.nextSteps.map(s => `- ${s}`).join("\n")}
           <h2 className="text-xl font-bold text-red-500 mb-2">Danger Zone</h2>
           <p className="text-red-300/80 mb-6 text-sm">
             This system stores research about real people and companies to improve future recommendations. 
-            If you wish to remove all data collected and generated during this meeting (including embeddings and outcomes), you can permanently delete it here.
+            If you wish to remove all data collected and generated during this meeting (including embeddings, outcomes and the consent log), you can permanently delete it here.
           </p>
-          <button 
-            disabled={isDeleting}
-            onClick={async () => {
-              if (!confirm("Are you sure? This action cannot be undone and will permanently delete all data from this meeting.")) return;
-              setIsDeleting(true);
-              try {
-                await fetch(`/api/delete?meetingId=${meetingId}`, { method: "DELETE" });
+          {meetingId && (
+            <DeleteMeetingDataButton
+              meetingId={meetingId}
+              onDeleted={() => {
+                // A full page load, so this page's "no meeting" redirect can't run in between.
                 clearMeetingData();
-                router.push("/setup");
-              } catch (e) {
-                console.error("Failed to delete", e);
-                setIsDeleting(false);
-              }
-            }}
-            className="px-6 py-2 border border-red-500 text-red-500 hover:bg-red-500 hover:text-white rounded-lg font-bold transition-colors disabled:opacity-50"
-          >
-            {isDeleting ? "Deleting..." : "Delete this meeting's data"}
-          </button>
+                window.location.replace("/setup");
+              }}
+            />
+          )}
         </div>
 
       </main>

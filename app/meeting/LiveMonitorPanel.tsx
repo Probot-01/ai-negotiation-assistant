@@ -1,37 +1,61 @@
 "use client";
 
-import React, { useState, useRef, useEffect } from "react";
+import React, { useState, useRef, useEffect, useMemo } from "react";
 import { useMeeting } from "@/lib/context/MeetingContext";
 import type { LiveInsight } from "@/types/insight";
 import type { Commitment } from "@/types/commitment";
 import { useRouter } from "next/navigation";
-import { AudioCapture } from "@/lib/audio/audioCapture";
+import { AudioCapture, type CaptureMode } from "@/lib/audio/audioCapture";
+import { useRecordingConsent } from "@/components/consent/useRecordingConsent";
+import type { Concession, DealTerm, LiveResume, WalkAwayStatus } from "@/types/agents";
+import { WalkAwayAlert } from "./WalkAwayAlert";
+import { DealSheet } from "./DealSheet";
+import { TalkTimeCoach } from "./TalkTimeCoach";
+import { InsightFeedback, sendInsightFeedback, type Vote } from "./InsightFeedback";
+import { CoachOverlay } from "./CoachOverlay";
+import { loadLiveSnapshot, saveLiveSnapshot, type TranscriptSegment } from "@/lib/context/liveSnapshot";
 
 type SpeakerMapping = "me" | "them"; // 'me' == 'us' in API
 type InsightWithFade = LiveInsight & { faded?: boolean };
 
-interface TranscriptSegment {
-  id: string;
-  speakerId: number;
+interface OutgoingSegment {
+  speaker: "us" | "them";
   text: string;
-  isFinal: boolean;
 }
 
+/** Longest a non-urgent tip waits for a natural pause before it is shown anyway. */
+const MAX_HOLD_FOR_PAUSE_MS = 15000;
+
+/** How often queued transcript is sent to /api/analyze. The server decides when to run the LLM. */
+const ANALYZE_FLUSH_INTERVAL_MS = 4000;
+
 export function LiveMonitorPanel() {
-  const { meetingId, setRecapData } = useMeeting();
+  const { meetingId, setup, research, strategy, setRecapData } = useMeeting();
   const router = useRouter();
   
   const [isListening, setIsListening] = useState(false);
   const [speaker0Is, setSpeaker0Is] = useState<SpeakerMapping>("me");
   
-  const [consentGranted, setConsentGranted] = useState(false);
-  const [rateLimitCountdown, setRateLimitCountdown] = useState(0);
+  const { consentGranted, ensureConsent, consentDialog } = useRecordingConsent({
+    meetingId,
+    userName: setup?.userName,
+    userCompany: setup?.userCompany,
+  });
   
   const [transcript, setTranscript] = useState<TranscriptSegment[]>([]);
-  const [wordCountSinceAnalyze, setWordCountSinceAnalyze] = useState(0);
   
   const [insights, setInsights] = useState<InsightWithFade[]>([]);
   const [commitments, setCommitments] = useState<Commitment[]>([]);
+  const [dealSheet, setDealSheet] = useState<DealTerm[]>([]);
+  const [walkAway, setWalkAway] = useState<WalkAwayStatus | null>(null);
+  const [concessions, setConcessions] = useState<Concession[]>([]);
+  const [restored, setRestored] = useState(false);
+  const [votes, setVotes] = useState<Record<string, Vote>>({});
+  // Non-urgent tips wait here for a natural pause so they don't land mid-sentence.
+  const heldInsightsRef = useRef<InsightWithFade[]>([]);
+  const holdTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const [heldCount, setHeldCount] = useState(0);
+  const isListeningRef = useRef(false);
   
   const [query, setQuery] = useState("");
   const [queryResponse, setQueryResponse] = useState<string | null>(null);
@@ -40,30 +64,257 @@ export function LiveMonitorPanel() {
   const captureRef = useRef<AudioCapture | null>(null);
   const isFirstCallRef = useRef(true);
   const [audioStatus, setAudioStatus] = useState<string>('idle');
+  const [captureMode, setCaptureMode] = useState<CaptureMode | null>(null);
+  const [captureNotice, setCaptureNotice] = useState<string | null>(null);
+  /** Words being spoken right now (not final yet), per speaker number. */
+  const [interim, setInterim] = useState<Record<number, string>>({});
+
+  // Live analysis queue. Every final segment is queued and sent in batches; nothing is dropped.
+  const speaker0IsRef = useRef<SpeakerMapping>(speaker0Is);
+  const outgoingRef = useRef<OutgoingSegment[]>([]);
+  const analyzeInFlightRef = useRef(false);
+  const serverHasPendingRef = useRef(false);
+  const needsContextRef = useRef(true);
+  const flushTimerRef = useRef<ReturnType<typeof setInterval> | null>(null);
 
   useEffect(() => {
-    let timer: NodeJS.Timeout;
-    if (rateLimitCountdown > 0) {
-      timer = setInterval(() => {
-        setRateLimitCountdown(prev => prev - 1);
-      }, 1000);
+    speaker0IsRef.current = speaker0Is;
+  }, [speaker0Is]);
+
+  useEffect(() => {
+    isListeningRef.current = isListening;
+  }, [isListening]);
+
+  // Restore the screen after a refresh. The server may still have the session; if it doesn't,
+  // the next call gets a 409 and resends the plan together with this restored state.
+  useEffect(() => {
+    if (!meetingId) return;
+    const snap = loadLiveSnapshot(meetingId);
+    if (snap && snap.transcript.length > 0) {
+      setSpeaker0Is(snap.speaker0Is);
+      setTranscript(snap.transcript);
+      setInsights(snap.insights);
+      setCommitments(snap.commitments);
+      setDealSheet(snap.dealSheet);
+      setWalkAway(snap.walkAway);
+      setConcessions(snap.concessions);
+      isFirstCallRef.current = false;
     }
-    return () => clearInterval(timer);
-  }, [rateLimitCountdown]);
+    setRestored(true);
+  }, [meetingId]);
+
+  useEffect(() => {
+    if (!meetingId || !restored) return;
+    saveLiveSnapshot(meetingId, { speaker0Is, transcript, insights, commitments, dealSheet, walkAway, concessions });
+  }, [meetingId, restored, speaker0Is, transcript, insights, commitments, dealSheet, walkAway, concessions]);
+
+  const toSpeaker = (speakerId: number): "us" | "them" =>
+    (speakerId === 0) === (speaker0Is === "me") ? "us" : "them";
+
+  const spokenLines = useMemo(
+    () => transcript.map(s => ({ speaker: (s.speakerId === 0) === (speaker0Is === "me") ? "us" as const : "them" as const, text: s.text })),
+    [transcript, speaker0Is]
+  );
+
+  const showInsights = (list: InsightWithFade[]) => {
+    if (list.length === 0) return;
+    setInsights(prev => [...list, ...prev].slice(0, 10));
+    list.forEach(ins => {
+      if (ins.tier === "pause") {
+        // Fade three minutes after it was actually shown.
+        setTimeout(() => {
+          setInsights(current => current.map(c => c.id === ins.id ? { ...c, faded: true } : c));
+        }, 180000);
+      }
+    });
+  };
+
+  const releaseHeldInsights = () => {
+    if (holdTimerRef.current) clearTimeout(holdTimerRef.current);
+    holdTimerRef.current = null;
+    const held = heldInsightsRef.current.splice(0);
+    setHeldCount(0);
+    showInsights(held);
+  };
+
+  const applyAnalysis = (data: {
+    insights?: LiveInsight[];
+    commitments?: Commitment[];
+    dealSheet?: DealTerm[];
+    walkAway?: WalkAwayStatus | null;
+    concessions?: Concession[];
+  }) => {
+    if (data.dealSheet) setDealSheet(data.dealSheet);
+    if (data.concessions) setConcessions(data.concessions);
+    if (data.walkAway !== undefined) setWalkAway(data.walkAway);
+    if (data.insights?.length) {
+      const fresh: InsightWithFade[] = data.insights.map((i: LiveInsight) => ({ ...i, faded: false }));
+      // Urgent tips show now; the rest wait for a pause while audio is live.
+      const holdThese = (i: InsightWithFade) => i.tier === "pause" && isListeningRef.current;
+      showInsights(fresh.filter(i => !holdThese(i)));
+      const later = fresh.filter(holdThese);
+      if (later.length) {
+        heldInsightsRef.current.push(...later);
+        setHeldCount(heldInsightsRef.current.length);
+        if (!holdTimerRef.current) holdTimerRef.current = setTimeout(releaseHeldInsights, MAX_HOLD_FOR_PAUSE_MS);
+      }
+    }
+    if (data.commitments?.length) {
+      const serverCommitments = data.commitments;
+      // Keep the user's confirm ticks; the server doesn't know about them.
+      setCommitments(prev => serverCommitments.map(c => ({
+        ...c,
+        confirmed: prev.find(p => p.id === c.id)?.confirmed ?? c.confirmed,
+      })));
+    }
+  };
+
+  // Live results pushed by the server as soon as Claude returns them. If the stream is down,
+  // the server falls back to returning results on the regular /api/analyze requests.
+  const applyAnalysisRef = useRef(applyAnalysis);
+  applyAnalysisRef.current = applyAnalysis;
+  useEffect(() => {
+    if (!meetingId || typeof EventSource === "undefined") return;
+    const es = new EventSource(`/api/analyze/stream?meetingId=${encodeURIComponent(meetingId)}`);
+    es.addEventListener("analysis", (e) => {
+      try {
+        applyAnalysisRef.current(JSON.parse((e as MessageEvent<string>).data));
+      } catch (err) {
+        console.error("[Analyze stream] Bad event:", err);
+      }
+    });
+    es.addEventListener("analysis-error", (e) => {
+      try {
+        const data = JSON.parse((e as MessageEvent<string>).data);
+        if (data.capReached) setCaptureNotice(data.message);
+      } catch {
+        /* ignore */
+      }
+    });
+    return () => es.close();
+  }, [meetingId]);
+
+  /** What the server needs to pick up where it left off if it lost the session (restart). */
+  const buildResume = (): LiveResume | undefined => {
+    if (isFirstCallRef.current) return undefined;
+    return {
+      turns: transcript.filter(s => s.text.trim()).slice(-300).map(s => ({ speaker: toSpeaker(s.speakerId), text: s.text })),
+      dealSheet,
+      walkAway,
+      concessions,
+      commitments,
+      insightTexts: insights.map(i => i.text).slice(0, 50),
+    };
+  };
+
+  const flushToAnalyze = async () => {
+    if (!meetingId || analyzeInFlightRef.current) return;
+    if (outgoingRef.current.length === 0 && !serverHasPendingRef.current) return;
+
+    const segments = outgoingRef.current.splice(0);
+    const sendContext = isFirstCallRef.current || needsContextRef.current;
+    analyzeInFlightRef.current = true;
+    try {
+      const r = await fetch('/api/analyze', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          meetingId,
+          segments,
+          isFirstCall: isFirstCallRef.current,
+          context: sendContext && setup ? { setup, research, strategy, resume: buildResume() } : undefined,
+        })
+      });
+
+      if (r.status === 409) {
+        // Server lost the session (restart). Segments were not stored: requeue and resend with the plan.
+        outgoingRef.current.unshift(...segments);
+        needsContextRef.current = true;
+        return;
+      }
+      // From here on the server has stored the segments, even if the analysis itself failed.
+      isFirstCallRef.current = false;
+      needsContextRef.current = false;
+      if (!r.ok) {
+        serverHasPendingRef.current = true;
+        if (r.status === 402) {
+          const data = await r.json().catch(() => ({}));
+          setCaptureNotice(data.error || "This meeting has reached its AI spending cap.");
+          serverHasPendingRef.current = false;
+          return;
+        }
+        console.error('[Analyze] Error:', r.status, await r.text().catch(() => ''));
+        return;
+      }
+      const data = await r.json();
+      serverHasPendingRef.current = Boolean(data.pending);
+      applyAnalysis(data);
+    } catch (err) {
+      // Network failure: we don't know if the server got them, so requeue rather than lose them.
+      outgoingRef.current.unshift(...segments);
+      console.error('[Analyze] Error:', err);
+    } finally {
+      analyzeInFlightRef.current = false;
+    }
+  };
+
+  // Keep the timer pointed at the latest flush function (it closes over meeting context).
+  const flushRef = useRef(flushToAnalyze);
+  flushRef.current = flushToAnalyze;
+
+  useEffect(() => {
+    if (!isListening) return;
+    flushTimerRef.current = setInterval(() => { void flushRef.current(); }, ANALYZE_FLUSH_INTERVAL_MS);
+    return () => {
+      if (flushTimerRef.current) clearInterval(flushTimerRef.current);
+      flushTimerRef.current = null;
+    };
+  }, [isListening]);
 
   const startListening = async () => {
-    if (!consentGranted) {
-      alert('Please confirm all participants consent to recording.')
-      return
-    }
+    // Ask everyone for consent (once per meeting) before any audio leaves the browser.
+    if (!(await ensureConsent())) return
     
+    // Short-lived Deepgram keys from the server; the main key never reaches the browser.
+    // Fetched again on every reconnect, since each key only lives a few minutes.
+    const getDeepgramKey = async () => {
+      const tokenRes = await fetch('/api/deepgram/token', { cache: 'no-store' })
+      const tokenData = await tokenRes.json()
+      if (!tokenRes.ok || !tokenData.key) throw new Error(tokenData.error || 'No key returned')
+      return tokenData.key as string
+    }
+
+    setCaptureNotice(null)
+    setInterim({})
     captureRef.current = new AudioCapture()
     
     await captureRef.current.start({
-      deepgramApiKey: process.env.NEXT_PUBLIC_DEEPGRAM_API_KEY!,
+      getDeepgramKey,
+
+      onModeChange: (mode) => {
+        setCaptureMode(mode)
+        // With two channels the mic is always you; the manual mapping only applies to mic-only.
+        if (mode === 'two-channel') setSpeaker0Is('me')
+      },
+
+      onNotice: (message) => setCaptureNotice(message),
+
+      onPause: () => {
+        if (heldInsightsRef.current.length) releaseHeldInsights()
+      },
       
       onTranscript: (text, speakerNum, isFinal) => {
-        if (isFinal) {
+        if (!isFinal) {
+          setInterim(prev => ({ ...prev, [speakerNum]: text }))
+          return
+        }
+        setInterim(prev => {
+          if (!(speakerNum in prev)) return prev
+          const next = { ...prev }
+          delete next[speakerNum]
+          return next
+        })
+        if (text.trim()) {
           // Add to transcript display
           setTranscript(prev => {
             const last = prev[prev.length - 1];
@@ -81,51 +332,26 @@ export function LiveMonitorPanel() {
             }];
           });
           
-          // Send to analyze API
-          const resolvedSpeaker = (speakerNum === 0) === (speaker0Is === "me") ? 'us' : 'them';
-          fetch('/api/analyze', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({
-              meetingId,
-              newTranscriptSegment: { speaker: resolvedSpeaker, text: text.trim() },
-              isFirstCall: isFirstCallRef.current
-            })
-          })
-          .then(async r => {
-            if (r.status === 429) {
-              setRateLimitCountdown(20);
-              throw new Error("Rate limit exceeded");
-            }
-            return r.json();
-          })
-          .then(data => {
-            if (data.insights?.length) {
-              const newInsights: InsightWithFade[] = data.insights.map((i: LiveInsight) => ({ ...i, faded: false }));
-              setInsights(prev => [...newInsights, ...prev].slice(0, 10));
-              newInsights.forEach(ins => {
-                if (ins.tier === "pause") {
-                  setTimeout(() => {
-                    setInsights(current => current.map(c => c.id === ins.id ? { ...c, faded: true } : c));
-                  }, 180000);
-                }
-              });
-            }
-            if (data.commitments?.length) setCommitments(data.commitments);
-            isFirstCallRef.current = false;
-          })
-          .catch(err => console.error('[Analyze] Error:', err))
+          // Queue for the live coach; the flush timer sends everything queued in one batch.
+          const trimmed = text.trim();
+          if (trimmed) {
+            const resolvedSpeaker = (speakerNum === 0) === (speaker0IsRef.current === "me") ? 'us' : 'them';
+            outgoingRef.current.push({ speaker: resolvedSpeaker, text: trimmed });
+            // A number from their side may cross the walk-away point: send it now for the instant check.
+            if (resolvedSpeaker === 'them' && /\d/.test(trimmed)) void flushRef.current();
+          }
         }
       },
       
       onError: (error) => {
-        alert(error)
+        setCaptureNotice(error)
         setIsListening(false)
       },
       
       onStatusChange: (status) => {
         setAudioStatus(status)
-        setIsListening(status === 'active')
+        // Stay "listening" through a reconnect: audio is buffered and sent once it's back.
+        setIsListening(status === 'active' || status === 'reconnecting')
       }
     })
   }
@@ -133,6 +359,10 @@ export function LiveMonitorPanel() {
   const stopListening = () => {
     captureRef.current?.stop()
     setIsListening(false)
+    setInterim({})
+    releaseHeldInsights()
+    // Send whatever was said since the last flush.
+    void flushRef.current()
   }
 
   const handleQuery = async (e: React.FormEvent) => {
@@ -164,6 +394,16 @@ export function LiveMonitorPanel() {
     setInsights(prev => prev.filter(i => i.id !== id));
   };
 
+  const voteOnInsight = (insight: LiveInsight, vote: Vote | null) => {
+    setVotes(prev => {
+      const next = { ...prev };
+      if (vote) next[insight.id] = vote;
+      else delete next[insight.id];
+      return next;
+    });
+    if (meetingId) void sendInsightFeedback(meetingId, insight, vote);
+  };
+
   const toggleCommitment = (id: string) => {
     setCommitments(prev => prev.map(c => c.id === id ? { ...c, confirmed: !c.confirmed } : c));
   };
@@ -189,22 +429,38 @@ export function LiveMonitorPanel() {
     return <div className="flex-1 flex items-center justify-center text-neutral-500 p-6">No meeting context.</div>;
   }
 
-  const interruptInsights = insights.filter(i => i.tier === "interrupt" && !i.faded);
+  // Commitments go to the Commitment Log quietly; the banner is for things to act on now.
+  const interruptInsights = insights.filter(i => i.tier === "interrupt" && !i.faded && i.type !== "commitment");
   const pauseInsights = insights.filter(i => i.tier === "pause" && !i.faded);
 
   return (
     <div className="flex flex-col h-full overflow-hidden">
-      
+      {consentDialog}
+      <WalkAwayAlert status={walkAway} condition={setup?.walkAwayCondition ?? ""} />
+
       {/* Top Banner for Interrupt Tier */}
       {interruptInsights.length > 0 && (
         <div className="flex flex-col gap-2 mb-4 shrink-0">
           {interruptInsights.map(insight => (
-            <div key={insight.id} className="relative bg-red-950/40 border-l-4 border-l-red-500 border-t border-r border-b border-red-900 rounded-r-lg p-4 shadow-lg shadow-red-900/20">
-              <div className="flex justify-between items-start">
-                <span className="text-red-400 font-bold uppercase text-xs tracking-wider mb-1 block">Critical Alert</span>
-                <button onClick={() => dismissInsight(insight.id)} className="text-red-500 hover:text-red-300">✕</button>
+            <div
+              key={insight.id}
+              role="alert"
+              className={`relative border-l-4 border-t border-r border-b rounded-r-lg p-3 shadow-lg ${
+                insight.type === "warning"
+                  ? "bg-red-950/40 border-l-red-500 border-red-900 shadow-red-900/20"
+                  : "bg-amber-950/30 border-l-amber-500 border-amber-900/60 shadow-amber-900/10"
+              }`}
+            >
+              <div className="flex justify-between items-start gap-2">
+                <span className={`font-bold uppercase text-[10px] tracking-wider mb-1 block ${insight.type === "warning" ? "text-red-400" : "text-amber-400"}`}>
+                  {insight.type === "warning" ? "Watch out" : "Act now"}
+                </span>
+                <div className="flex items-center gap-2">
+                  <InsightFeedback vote={votes[insight.id]} onVote={(v) => voteOnInsight(insight, v)} />
+                  <button onClick={() => dismissInsight(insight.id)} aria-label="Dismiss" className="text-neutral-400 hover:text-neutral-200">✕</button>
+                </div>
               </div>
-              <p className="text-red-100 font-medium">{insight.text}</p>
+              <p className={`font-medium ${insight.type === "warning" ? "text-red-100" : "text-amber-50"}`}>{insight.text}</p>
             </div>
           ))}
         </div>
@@ -217,32 +473,34 @@ export function LiveMonitorPanel() {
         <div className="flex-1 flex flex-col min-w-0 md:min-w-[300px] border border-neutral-800 rounded-xl bg-neutral-900/30 overflow-hidden">
           <div className="flex flex-col md:flex-row items-start md:items-center justify-between p-3 border-b border-neutral-800 bg-neutral-900 gap-3">
             <h3 className="font-semibold text-neutral-300">Live Transcript</h3>
-            <div className="flex items-center gap-3">
+            <div className="flex flex-wrap items-center gap-3">
               <label className="text-xs text-neutral-400 flex items-center gap-2">
                 Speaker 0 is:
                 <select 
                   value={speaker0Is} 
                   onChange={(e) => setSpeaker0Is(e.target.value as SpeakerMapping)}
-                  className="bg-neutral-800 border-none rounded px-2 py-1 text-xs text-neutral-200 outline-none"
+                  disabled={captureMode === 'two-channel'}
+                  title={captureMode === 'two-channel' ? "Your mic and the shared tab are recorded separately, so speakers are labeled automatically." : undefined}
+                  className="bg-neutral-800 border-none rounded px-2 py-1 text-xs text-neutral-200 outline-none disabled:opacity-50"
                 >
                   <option value="me">Me</option>
                   <option value="them">Them</option>
                 </select>
               </label>
-              <div className="flex flex-col gap-2 items-end">
-                <label className="text-xs text-neutral-400 flex items-center gap-2 cursor-pointer bg-neutral-800/50 p-1.5 rounded">
-                  <input type="checkbox" checked={consentGranted} onChange={e => setConsentGranted(e.target.checked)} className="accent-rose-500" />
-                  <span className="max-w-[200px] leading-tight" title="This meeting will be recorded and analyzed by AI. Ensure all participants are aware and have consented, in line with your local recording laws.">
-                    Confirm all participants consent to recording
-                  </span>
-                </label>
+              <div className="flex gap-2 items-center">
+                <CoachOverlay
+                  insights={insights}
+                  dealSheet={dealSheet}
+                  walkAway={walkAway}
+                  walkAwayCondition={setup?.walkAwayCondition ?? ""}
+                  lines={spokenLines}
+                />
                 <button 
                   onClick={isListening ? stopListening : startListening}
-                  disabled={!consentGranted && !isListening}
                   className={`px-3 py-1 rounded text-xs font-bold uppercase transition-colors ${
                     isListening 
                       ? "bg-red-500/20 text-red-500 hover:bg-red-500/30" 
-                      : (consentGranted ? "bg-green-500/20 text-green-500 hover:bg-green-500/30" : "bg-neutral-800 text-neutral-600 cursor-not-allowed")
+                      : "bg-green-500/20 text-green-500 hover:bg-green-500/30"
                   }`}
                 >
                   {isListening ? "Stop Listening" : "Start Listening"}
@@ -272,12 +530,35 @@ export function LiveMonitorPanel() {
                 </div>
               );
             })}
+            {Object.entries(interim).map(([speakerId, text]) => {
+              const isMe = toSpeaker(Number(speakerId)) === "us";
+              return (
+                <div key={`interim-${speakerId}`} className={`flex flex-col ${isMe ? "items-end" : "items-start"}`}>
+                  <div className="p-2.5 rounded-lg max-w-[85%] text-sm italic text-neutral-500 border border-dashed border-neutral-800">
+                    {text}
+                  </div>
+                </div>
+              );
+            })}
           </div>
           
+          {captureNotice && (
+            <div role="status" className="flex items-start justify-between gap-2 border-t border-amber-900/40 bg-amber-950/30 px-3 py-2 text-xs text-amber-200">
+              <span>{captureNotice}</span>
+              <button onClick={() => setCaptureNotice(null)} aria-label="Dismiss" className="text-amber-400 hover:text-amber-200">✕</button>
+            </div>
+          )}
+          <TalkTimeCoach lines={spokenLines} />
           <div className="p-2 border-t border-neutral-800 text-center text-xs text-neutral-500 bg-neutral-900/50 flex items-center justify-center gap-4">
             {audioStatus === 'requesting' && <span className="text-amber-500 font-bold">Requesting permissions...</span>}
-            {audioStatus === 'active' && <span className="text-red-500 font-bold flex items-center gap-2"><span className="h-2 w-2 rounded-full bg-red-500 animate-pulse"></span> Live — capturing both sides</span>}
-            {(audioStatus === 'idle' || audioStatus === 'stopped') && <span>{!consentGranted ? "Check consent box to start" : "Microphone off"}</span>}
+            {audioStatus === 'active' && (
+              <span className="text-red-500 font-bold flex items-center gap-2">
+                <span className="h-2 w-2 rounded-full bg-red-500 animate-pulse"></span>
+                {captureMode === 'two-channel' ? "Live: your mic and the call, recorded separately" : "Live: microphone only"}
+              </span>
+            )}
+            {audioStatus === 'reconnecting' && <span className="text-amber-500 font-bold">Reconnecting to transcription. Audio is being kept and will catch up.</span>}
+            {(audioStatus === 'idle' || audioStatus === 'stopped') && <span>{!consentGranted ? "You'll confirm consent when you start" : "Microphone off"}</span>}
           </div>
         </div>
 
@@ -286,7 +567,14 @@ export function LiveMonitorPanel() {
           
           {/* Pause Tier Insights */}
           <div className="flex-1 border border-indigo-900/30 rounded-xl bg-indigo-950/10 overflow-y-auto custom-scrollbar p-4 relative">
-            <h3 className="font-semibold text-indigo-300 mb-3 sticky top-0 bg-neutral-950/80 backdrop-blur pb-2 z-10">Tactical Coaching</h3>
+            <h3 className="font-semibold text-indigo-300 mb-3 sticky top-0 bg-neutral-950/80 backdrop-blur pb-2 z-10 flex items-baseline justify-between gap-2">
+              Tactical Coaching
+              {heldCount > 0 && (
+                <span className="text-[11px] font-normal text-indigo-400/70">
+                  {heldCount} tip{heldCount === 1 ? "" : "s"} waiting for a pause
+                </span>
+              )}
+            </h3>
             
             {pauseInsights.length === 0 && (
               <p className="text-neutral-600 text-sm italic">No tactical suggestions yet.</p>
@@ -295,16 +583,21 @@ export function LiveMonitorPanel() {
             <div className="space-y-3">
               {pauseInsights.map(insight => (
                 <div key={insight.id} className="bg-indigo-900/20 border border-indigo-800/50 rounded p-3 relative group animate-in fade-in slide-in-from-right-4 duration-300">
-                  <button onClick={() => dismissInsight(insight.id)} className="absolute top-2 right-2 text-indigo-500 hover:text-indigo-300 opacity-0 group-hover:opacity-100 transition-opacity">✕</button>
+                  <button onClick={() => dismissInsight(insight.id)} aria-label="Dismiss" className="absolute top-2 right-2 text-indigo-500 hover:text-indigo-300 opacity-0 group-hover:opacity-100 focus-visible:opacity-100 transition-opacity">✕</button>
                   <span className="text-[10px] font-bold uppercase text-indigo-400 tracking-wider mb-1 block">{insight.type}</span>
                   <p className="text-sm text-indigo-100">{insight.text}</p>
+                  <div className="mt-1.5 flex justify-end">
+                    <InsightFeedback vote={votes[insight.id]} onVote={(v) => voteOnInsight(insight, v)} />
+                  </div>
                 </div>
               ))}
             </div>
           </div>
 
+          <DealSheet terms={dealSheet} concessions={concessions} />
+
           {/* Commitment Log */}
-          <div className="h-1/3 min-h-[150px] border border-emerald-900/30 rounded-xl bg-emerald-950/10 flex flex-col overflow-hidden">
+          <div className="h-1/4 min-h-[120px] border border-emerald-900/30 rounded-xl bg-emerald-950/10 flex flex-col overflow-hidden">
             <h3 className="font-semibold text-emerald-400 p-3 border-b border-emerald-900/30 bg-emerald-950/20">Commitment Log</h3>
             <div className="flex-1 overflow-y-auto p-3 space-y-2 custom-scrollbar">
               {commitments.length === 0 ? (
@@ -320,6 +613,9 @@ export function LiveMonitorPanel() {
                         <td className="py-2 px-2 text-emerald-200">
                           <span className="text-emerald-500 font-bold mr-2 uppercase text-[10px]">{c.speaker === "us" ? "We said:" : "They said:"}</span>
                           <span className={c.confirmed ? "line-through opacity-50" : ""}>{c.text}</span>
+                          {c.quoteVerified === false && (
+                            <span className="ml-2 text-[10px] uppercase text-amber-500" title="The coach's wording couldn't be matched to the transcript. Check it before relying on it.">check wording</span>
+                          )}
                         </td>
                       </tr>
                     ))}
