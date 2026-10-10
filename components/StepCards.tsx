@@ -1,88 +1,87 @@
 "use client";
 
 import Link from "next/link";
+import { useMeeting } from "@/lib/context/MeetingContext";
 
-const steps = [
-  {
-    href: "/setup",
-    step: "01",
-    title: "Setup Session",
-    description:
-      "Upload documents, define objectives, set your BATNA, and generate your negotiation strategy.",
-    icon: "⚙",
-    color: "var(--accent)",
-  },
-  {
-    href: "/meeting",
-    step: "02",
-    title: "Live Meeting",
-    description:
-      "Real-time transcript monitoring, tactic detection, and streaming tactical suggestions as you negotiate.",
-    icon: "🎙",
-    color: "var(--success)",
-  },
-  {
-    href: "/recap",
-    step: "03",
-    title: "Debrief",
-    description:
-      "Post-meeting analysis — objectives achieved, counterparty tactics used, and follow-up actions.",
-    icon: "📊",
-    color: "var(--warning)",
-  },
-];
+interface Step {
+  step: string;
+  title: string;
+  description: string;
+  icon: string;
+  /** Where the card goes, or null when the step isn't available yet. */
+  href: string | null;
+  cta: string;
+  /** Shown instead of the CTA when the step isn't available. */
+  blockedReason?: string;
+}
 
 export default function StepCards() {
+  const { meetingId, setup, fullTranscript } = useMeeting();
+  const hasMeeting = Boolean(meetingId && setup);
+  const counterparty = setup?.counterpartyCompany?.trim();
+
+  const steps: Step[] = [
+    {
+      step: "01",
+      title: "Prepare",
+      description: "Set your goal and walk-away point, add background documents, and get a research and strategy brief.",
+      icon: "⚙",
+      href: "/setup",
+      cta: hasMeeting ? "Start a new meeting" : "Set up a meeting",
+    },
+    {
+      step: "02",
+      title: "Live meeting",
+      description: "Live transcript with coaching, commitment tracking and walk-away alerts while you negotiate.",
+      icon: "🎙",
+      href: hasMeeting ? "/meeting" : null,
+      cta: counterparty ? `Continue meeting with ${counterparty}` : "Continue your meeting",
+      blockedReason: "Set up a meeting first.",
+    },
+    {
+      step: "03",
+      title: "Debrief",
+      description: "A recap of what was agreed, which tactics were used, and follow-up actions.",
+      icon: "📊",
+      href: hasMeeting && fullTranscript ? "/recap" : null,
+      cta: "Open the recap",
+      blockedReason: hasMeeting ? "Available after you end the meeting." : "Available after your first meeting.",
+    },
+  ];
+
   return (
-    <div
-      style={{
-        display: "grid",
-        gridTemplateColumns: "repeat(auto-fit, minmax(280px, 1fr))",
-        gap: "1.5rem",
-        marginBottom: "3rem",
-      }}
-    >
-      {steps.map((s) => (
-        <Link
-          key={s.href}
-          href={s.href}
-          className="surface"
-          style={{
-            display: "block",
-            textDecoration: "none",
-            transition: "transform 0.2s ease, box-shadow 0.2s ease, border-color 0.2s ease",
-            cursor: "pointer",
-          }}
-          onMouseEnter={(e) => {
-            const el = e.currentTarget as HTMLElement;
-            el.style.transform = "translateY(-4px)";
-            el.style.borderColor = s.color;
-            el.style.boxShadow = `0 8px 32px ${s.color}22`;
-          }}
-          onMouseLeave={(e) => {
-            const el = e.currentTarget as HTMLElement;
-            el.style.transform = "translateY(0)";
-            el.style.borderColor = "var(--border)";
-            el.style.boxShadow = "none";
-          }}
-        >
-          <div
-            style={{
-              fontSize: "0.7rem",
-              fontWeight: 700,
-              color: s.color,
-              letterSpacing: "0.12em",
-              marginBottom: "0.75rem",
-              textTransform: "uppercase",
-            }}
-          >
-            STEP {s.step}
-          </div>
-          <div style={{ fontSize: "1.75rem", marginBottom: "0.5rem" }}>{s.icon}</div>
-          <h2 style={{ fontSize: "1.15rem", marginBottom: "0.5rem" }}>{s.title}</h2>
-          <p style={{ fontSize: "0.875rem", lineHeight: 1.6 }}>{s.description}</p>
-        </Link>
-      ))}
-    </div>
+    <ol className="mb-12 grid list-none grid-cols-1 gap-6 md:grid-cols-3" aria-label="How it works">
+      {steps.map((s) => {
+        const body = (
+          <>
+            <div className="mb-3 text-xs font-bold uppercase tracking-[0.12em] text-indigo-400">Step {s.step}</div>
+            <div className="mb-2 text-3xl" aria-hidden="true">{s.icon}</div>
+            <h2 className="mb-2 text-lg">{s.title}</h2>
+            <p className="mb-4 text-sm leading-relaxed">{s.description}</p>
+            {s.href ? (
+              <span className="text-sm font-semibold text-indigo-300">{s.cta} →</span>
+            ) : (
+              <span className="text-sm text-neutral-400">{s.blockedReason}</span>
+            )}
+          </>
+        );
+        return (
+          <li key={s.step}>
+            {s.href ? (
+              <Link
+                href={s.href}
+                className="surface block h-full transition hover:-translate-y-1 hover:border-indigo-500 focus-visible:-translate-y-1 focus-visible:border-indigo-500"
+              >
+                {body}
+              </Link>
+            ) : (
+              <div className="surface h-full opacity-75" aria-disabled="true">
+                {body}
+              </div>
+            )}
+          </li>
+        );
+      })}
+    </ol>
   );
 }

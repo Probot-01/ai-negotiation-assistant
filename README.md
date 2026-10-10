@@ -1,271 +1,128 @@
-# NegotiationIQ
+# Negotiation Copilot
 
-> AI-powered negotiation intelligence platform. Research counterparties, receive real-time strategic guidance during live meetings, and extract structured intelligence from every negotiation.
+An AI assistant for one negotiation at a time. Before the meeting it researches the other side and writes you a strategy brief. During the call it listens, coaches you live and tracks what each side commits to. Afterwards it writes the recap and the follow-up.
 
-![Next.js](https://img.shields.io/badge/Next.js-14-black?logo=next.js)
-![TypeScript](https://img.shields.io/badge/TypeScript-5-blue?logo=typescript)
-![Groq](https://img.shields.io/badge/Groq-LLaMA_3.3_70B-orange)
-![ChromaDB](https://img.shields.io/badge/ChromaDB-Vector_Store-purple)
-![Deepgram](https://img.shields.io/badge/Deepgram-Nova--2-green)
-![License](https://img.shields.io/badge/License-MIT-lightgrey)
+Built with Next.js 14 (App Router) and TypeScript. Uses Claude for every AI step, Deepgram for live transcription, Tavily for web research and ChromaDB for search over your documents.
+
+> **Status: prototype.** It runs locally for one user behind a single password. See [Known limitations](#known-limitations).
 
 ---
 
-## Overview
+## What it does
 
-Negotiation outcomes are heavily determined by **information asymmetry** — the side that knows more about the other's constraints, priorities, and alternatives holds a structural advantage. NegotiationIQ closes that gap by running a multi-agent AI pipeline before and during every negotiation.
+New here? **Try the demo meeting** (`/demo`): a sample negotiation with a ready-made brief and transcript, so you can try the prep brief, rehearsal and recap without filling in a setup first.
 
-The system operates across **three distinct phases**: pre-meeting counterparty research (autonomous ReAct agent loop across live web data), live meeting copilot (real-time transcript analysis with tiered insight delivery), and post-meeting debrief (structured recap with BATNA comparison, action items, and follow-up email draft). It is designed for enterprise sales teams, procurement leaders, legal negotiators, and founders who negotiate high-stakes deals repeatedly.
+### 1. Prepare (`/setup`, then the brief on `/meeting`)
+- Only two fields are required: who you're negotiating with and what you want. Your walk-away point, priorities, contacts and notes are optional, but they make the brief and the live alerts better.
+- Upload background documents (PDF, DOCX or TXT). They are split into chunks and indexed for this meeting only.
+- The research agent runs three Tavily web searches on the counterparty, indexes the results, and has Claude extract findings with confidence levels.
+- The strategy agent turns your setup and the research into a brief: situation, their likely position and constraints, your leverage, a recommended approach, questions to ask, red flags and a reminder of your walk-away point. Progress streams to the page as each step finishes.
+- **Rehearse** (`/rehearsal`): practise against an AI counterparty at three difficulty levels and get feedback before the real call.
 
-What makes it technically interesting is the combination of **Retrieval-Augmented Generation** for grounded, hallucination-resistant responses, a **multi-agent orchestration** layer where each specialist agent has a narrow scope, and a **real-time audio pipeline** using dual-stream capture and speaker diarization — all streaming live over SSE from a Next.js 14 App Router backend.
+### 2. Live meeting (`/meeting`)
+- Captures your microphone and the meeting tab's audio in Chrome and transcribes it with Deepgram, labelling speakers. The browser only gets a short-lived Deepgram key from the server.
+- Asks you to announce the recording and confirm everyone agreed before transcription starts.
+- Every transcript segment is kept. Claude coaching runs on batches of what was said since the last analysis, so it covers the whole conversation without a call per sentence.
+- Coaching uses your real plan and research, with the meeting context cached between calls.
+- Live panels: a deal sheet of terms as they converge, a walk-away alert when an offer crosses your limit, a commitment log, a talk-time and questions strip, and thumbs up or down on each insight.
+- A compact always-on-top overlay for use beside the call, in browsers that support Document Picture-in-Picture.
+- An "ask anything" box that answers from your research, your documents and the transcript so far.
+- If the page refreshes mid-meeting, the transcript and insights are restored.
 
----
+### 3. Debrief (`/recap`)
+- Claude reads the full transcript and compares what happened against your brief: outcome, what worked, what to improve, action items with owners and dates, and a follow-up email draft. Action items can be exported as calendar events (.ics).
+- Log how it went. Logged meetings appear under **Past meetings** on the home page. Sharing an outcome to improve future advice is a separate opt-in.
 
-## Architecture
-
-### System Layers
-
-| Layer | Purpose | Key Technologies |
-|-------|---------|-----------------|
-| **Ingestion** | Collect counterparty intelligence from live web data | Tavily Search API, PDF/DOCX text extraction |
-| **Knowledge** | Store and retrieve research for grounded responses | ChromaDB, OpenAI `text-embedding-3-small`, JSON knowledge graph |
-| **Agent Orchestration** | Coordinate specialist agents across research → strategy → live monitoring | Multi-agent ReAct loop, SSE streaming |
-| **Inference** | Structured LLM output with schema enforcement | Groq LLaMA 3.3 70B, Zod validation, JSON mode |
-| **Real-time Audio** | Capture both sides of audio, transcribe with speaker labels | Deepgram Nova-2, Web Audio API, `getDisplayMedia` |
-| **UX** | Streaming interface with progressive state updates | Next.js 14 App Router, React context, SSE |
-| **Learning Loop** | Collect post-meeting outcome labels for future fine-tuning | Outcome API, JSON storage, fine-tune pipeline scaffold |
-
----
-
-### Agent Architecture
-
-**Orchestrator** — The top-level controller. Accepts the meeting setup payload, sequences the Research and Strategy agents, exposes progress events via SSE, and handles graceful degradation if a downstream agent fails. It is intentionally thin — its only job is sequencing and error routing.
-
-**Research Agent** — Runs three targeted Tavily web searches against the counterparty, ingests the results into the per-meeting ChromaDB collection, then passes the raw sources through Groq to extract structured findings (`claim`, `confidence`). By separating research from strategy, the system can swap the web source (e.g., from Tavily to a CRM integration) without touching the strategy layer.
-
-**Strategy Agent** — Consumes the research summary and meeting setup to produce a structured `StrategyBrief`: situation analysis, their likely position, their constraints, our leverage points, recommended approach, five tactical questions, red flags, and a BATNA reminder. Uses Groq in JSON mode with a strict Zod schema — no free-text output that could silently malform.
-
-**Live Monitor Agent** — Processes incoming transcript segments during the live meeting. Produces two tiers of insights: `interrupt` (commitments, contradictions, price anchors — things that need immediate attention) and `pause` (patterns, strategic observations, questions to raise at the next natural break). Each insight includes a rationale and urgency score. Calls are debounced at 20-second intervals to respect API rate limits while keeping latency low.
-
-**Recap Agent** — At meeting end, receives the full transcript, pre-meeting strategy, and extracted commitments. Compares actual outcome against the original strategic brief to surface what worked and what to do differently. Produces a structured `MeetingRecap` including action items with owners and deadlines, key moments, and a ready-to-send follow-up email draft.
+### Privacy
+- `/privacy` explains what is stored, which services see it, and how to delete a meeting's data. Meeting data is deleted automatically after 90 days without activity (configurable).
 
 ---
 
-### RAG Pipeline
+## How it fits together
 
-1. **Ingestion** — Tavily search results and uploaded documents are chunked using a sliding window (chunk size: 512 tokens, 64-token overlap) to preserve semantic continuity across boundaries.
-2. **Embedding** — Each chunk is embedded via OpenAI `text-embedding-3-small` (1536 dimensions). Hash-based embeddings are used as a local fallback when the OpenAI key is unavailable.
-3. **Storage** — Embeddings are stored in per-meeting isolated ChromaDB collections. Isolation ensures that research from one meeting never bleeds into another counterparty's context.
-4. **Retrieval** — At query time (live meeting chatbox, strategy generation), the top-K most similar chunks are retrieved via cosine similarity.
-5. **Reranking** — Retrieved chunks are passed through a cross-encoder reranker (LLM-as-reranker) to re-score by relevance to the specific query, removing noise before context injection.
-6. **Context injection** — The reranked chunks are injected into agent prompts with source attribution, enabling responses grounded in actual research rather than LLM parametric memory.
+| Area | Where | Notes |
+|---|---|---|
+| Claude client | `lib/llm.ts` | One shared client. Sonnet 5.5 for research extraction, strategy and recap. Haiku 5.5 for live coaching, summaries, reranking and Q&A. Structured outputs use JSON schemas. A per-meeting spending cap and usage logging are applied to every call. |
+| Research and strategy | `lib/agents/orchestrator.ts`, `researchAgent.ts`, `strategyAgent.ts`, `app/api/research` | Streams progress over server-sent events. |
+| Live coaching | `app/api/analyze`, `lib/agents/monitorAgent.ts`, `conversationState.ts`, `liveChecks.ts`, `walkAwayTripwire.ts` | Older conversation is summarised to keep prompts short. Session state is in memory. |
+| Search over documents | `lib/rag/*`, `lib/db/vectorStore.ts` | About 300-token chunks with a two-sentence overlap. Local `Xenova/all-MiniLM-L6-v2` embeddings (no embedding API key needed). One ChromaDB collection per meeting. Claude reranks the top results. |
+| Entities | `lib/rag/entityExtractor.ts`, `lib/db/knowledgeGraph.ts` | A small JSON knowledge graph per meeting. |
+| Audio | `lib/audio/*`, `app/api/deepgram/token` | Mixes mic and tab audio, streams to Deepgram Nova-2. |
+| Security | `middleware.ts`, `lib/security/*` | Password login with a signed session cookie, per-IP API rate limit, meeting ID validation on every route that touches disk. |
+| Privacy | `lib/privacy/*`, `instrumentation.ts` | Consent log, data deletion, and the retention sweep, which starts with the server. |
 
----
-
-## Features
-
-### Pre-Meeting Intelligence
-- Autonomous counterparty research via multi-step Tavily web search
-- Extracts: recent news, financial position, leadership signals, competitive pressures, strategic priorities
-- Generates a structured strategy brief with BATNA analysis, likely positions, leverage points, and five suggested tactical questions
-- All claims are sourced — strategy references specific research findings, not hallucinations
-
-### Live Meeting Copilot
-- Captures both sides of audio: microphone (your voice) and system audio via `getDisplayMedia` (their voice through the meeting software)
-- Real-time transcription with speaker diarization via Deepgram Nova-2 WebSocket
-- Two-tier insight system:
-  - **Interrupt tier**: Commitment detected, contradiction flagged, price anchor identified — surfaces immediately
-  - **Pause tier**: Conversation pattern, strategic observation, suggested follow-up — surfaces between natural breaks
-- Live commitment log tracking what each side has agreed to
-- In-meeting query box with RAG access to pre-meeting research and live transcript context
-
-### Post-Meeting Recap
-- Extracts all commitments, action items with owners and deadlines, and key moments
-- Explicitly compares actual outcome against the pre-meeting strategic brief
-- Generates a follow-up email draft ready to send
-- Outcome tracking form for labelling whether the goal was achieved (feeds the fine-tuning pipeline)
+Meeting setup, research and strategy live in the browser (`localStorage`) and are sent to the server with each request. Knowledge graphs, outcomes, consent records and feedback are JSON files under `data/` (gitignored).
 
 ---
 
-## Tech Stack
-
-| Category | Technology | Rationale |
-|----------|-----------|-----------|
-| Framework | Next.js 14 (App Router) | Full-stack TypeScript, streaming SSE support, zero-config deployment |
-| Language | TypeScript | End-to-end type safety across agent interfaces, API contracts, and Zod schemas |
-| Primary LLM | Groq — LLaMA 3.3 70B | Fast inference for prototype; all agent code is pre-wired for Claude migration |
-| Embeddings | OpenAI `text-embedding-3-small` | Best-in-class retrieval quality at low cost |
-| Vector Store | ChromaDB | Local, free, and API-compatible with production vector DBs |
-| Transcription | Deepgram Nova-2 | Speaker diarization, low-latency WebSocket streaming, word-level confidence |
-| Web Search | Tavily | Structured web search purpose-built for LLM agents |
-| Schema Validation | Zod | Enforced on all LLM outputs — prevents malformed agent responses from crashing |
-| Audio Capture | Web Audio API + `getDisplayMedia` | No software install required — runs entirely in Chrome |
-
----
-
-## AI Concepts Implemented
-
-- [x] Retrieval Augmented Generation (RAG)
-- [x] Multi-agent orchestration with specialized agents
-- [x] Agentic ReAct loop (Reason → Act → Observe)
-- [x] Semantic chunking with sliding window overlap
-- [x] Cross-encoder reranking for retrieval precision
-- [x] Streaming LLM inference with structured schema enforcement (Zod + JSON mode)
-- [x] Named entity extraction and lightweight knowledge graph
-- [x] Real-time sentiment and hedge language detection
-- [x] Rolling transcript summarization for long meetings
-- [x] Speaker diarization with dual audio capture (mic + system audio)
-- [x] Outcome collection pipeline (fine-tuning scaffold)
-- [ ] Prompt caching — implemented, pending Anthropic migration
-- [ ] Fine-tuning on negotiation outcomes — pipeline ready, awaiting sufficient outcome data (200+ meetings)
-
----
-
-## Project Structure
-
-```
-negotiation-copilot/
-├── app/
-│   ├── api/
-│   │   ├── research/        # Orchestrator entry point, SSE streaming pipeline
-│   │   ├── analyze/         # Live monitor agent — called per transcript segment
-│   │   ├── recap/           # Post-meeting debrief generation
-│   │   ├── ingest/          # Document ingestion endpoint (PDF, DOCX, text)
-│   │   ├── query/           # RAG query endpoint for in-meeting chatbox
-│   │   ├── outcome/         # Post-meeting outcome label collection
-│   │   ├── strategy/        # Standalone strategy regeneration endpoint
-│   │   ├── deepgram/        # Deepgram token endpoint for client-side WebSocket
-│   │   ├── extract-text/    # PDF/DOCX text extraction endpoint
-│   │   └── delete/          # Meeting data cleanup endpoint
-│   ├── setup/               # Meeting setup form (counterparty details, goals, BATNA)
-│   ├── meeting/             # Live meeting page — strategy brief + copilot panel
-│   └── recap/               # Post-meeting recap and outcome submission
-├── lib/
-│   ├── agents/              # All agent classes (Orchestrator, Research, Strategy, Monitor, Recap)
-│   ├── rag/                 # Chunking, embedding, retrieval, reranking pipeline
-│   ├── db/                  # ChromaDB client and JSON knowledge graph
-│   ├── audio/               # Dual audio capture and Deepgram WebSocket client
-│   ├── prompts/             # All system prompts as exported TypeScript constants
-│   └── context/             # React MeetingContext — shared state across pages
-├── components/              # Shared UI components
-├── types/                   # TypeScript interfaces and Zod schemas
-└── data/                    # Local graph and outcome storage (gitignored)
-    ├── graphs/              # Per-entity knowledge graph JSON files
-    └── outcomes/            # Meeting outcome label records
-```
-
----
-
-## Getting Started
+## Getting started
 
 ### Prerequisites
+- Node.js 18 or newer
+- Python 3.8+ to run the ChromaDB server
+- Chrome, for capturing the meeting tab's audio
 
-- **Node.js 18+**
-- **Python 3.8+** (for ChromaDB server)
-- **Chrome** browser (required for `getDisplayMedia` system audio capture)
+### Environment variables
+Copy `.env.example` to `.env.local` and fill it in. Everything is read on the server only.
 
-### API Keys Required
+| Variable | Required | Purpose |
+|---|---|---|
+| `ANTHROPIC_API_KEY` | Yes | Claude, for every AI step. [console.anthropic.com](https://console.anthropic.com/settings/keys) |
+| `TAVILY_API_KEY` | Yes | Web research. [app.tavily.com](https://app.tavily.com) |
+| `DEEPGRAM_API_KEY` | Yes | Live transcription. Must be an Admin or Owner key, because the server uses it to mint 10-minute keys for the browser. [console.deepgram.com](https://console.deepgram.com) |
+| `DEEPGRAM_PROJECT_ID` | No | Deepgram project for the temporary keys. |
+| `APP_ACCESS_PASSWORD` | In production | The login password. If unset, the app is open in local dev and refuses all access in production. |
+| `CHROMA_HOST`, `CHROMA_PORT` | No | ChromaDB location. Defaults to `localhost:8000`. |
+| `MEETING_RETENTION_DAYS` | No | Delete meeting data after this many days without activity. Default 90; `0` turns it off. |
+| `MEETING_COST_CAP_USD` | No | Stop Claude calls for a meeting after it has spent this much. |
+| `LOG_LEVEL` | No | `debug`, `info` (default), `warn` or `error`. Logs are one JSON object per line. |
+| `RATE_LIMIT_DISABLED` | No | Set to `1` to turn off the per-IP API rate limit, for load tests. |
 
-| Variable | Service | Purpose | Get it at |
-|----------|---------|---------|-----------|
-| `GROQ_API_KEY` | Groq | LLM inference (research, strategy, monitor, recap) | [console.groq.com](https://console.groq.com) |
-| `OPENAI_API_KEY` | OpenAI | Embeddings only (`text-embedding-3-small`) | [platform.openai.com](https://platform.openai.com) |
-| `TAVILY_API_KEY` | Tavily | Web search for research agent | [app.tavily.com](https://app.tavily.com) |
-| `DEEPGRAM_API_KEY` | Deepgram | Server-side transcription config | [console.deepgram.com](https://console.deepgram.com) |
-| `NEXT_PUBLIC_DEEPGRAM_API_KEY` | Deepgram | Client-side WebSocket connection | Same key as above |
-| `CHROMA_HOST` | ChromaDB | Vector store host (default: `localhost`) | — |
-| `CHROMA_PORT` | ChromaDB | Vector store port (default: `8000`) | — |
-
-### Installation
+### Install and run
 
 ```bash
-# 1. Clone the repository
-git clone https://github.com/yourusername/negotiation-copilot
-cd negotiation-copilot
-
-# 2. Install dependencies
+git clone https://github.com/Probot-01/ai-negotiation-assistant
+cd ai-negotiation-assistant
 npm install
 
-# 3. Configure environment variables
-cp .env.local.example .env.local
-# Open .env.local and fill in your API keys
+cp .env.example .env.local   # then fill in your keys
 
-# 4. Start ChromaDB (keep this terminal open)
+# Terminal 1: ChromaDB
 pip install chromadb
 chroma run --host localhost --port 8000
 
-# 5. Start the application (new terminal)
+# Terminal 2: the app
 npm run dev
 ```
 
-Open **http://localhost:3000**
+Open http://localhost:3000. If ChromaDB isn't running, document search is skipped and the rest of the flow still works.
 
-> **Note:** ChromaDB must be running before starting the app. If ChromaDB is unavailable, research ingestion and RAG retrieval will be silently skipped — the core meeting flow will still work.
+### Scripts
 
-### How to Use
-
-1. **Go to `/setup`** — Fill in your name, company, the counterparty's details, meeting topic, your goal, and your walk-away condition (BATNA).
-2. **Optionally upload documents** — Contracts, previous meeting notes, pricing sheets. These are chunked and embedded into the meeting's RAG collection.
-3. **Click "Research & Generate Brief"** — Wait ~60 seconds while the agent searches the web, extracts findings, and generates your strategy brief.
-4. **Review the Strategy Brief** on the left panel of the meeting page — read the situation analysis, their likely position, leverage points, and tactical questions before the meeting starts.
-5. **When the meeting begins, click "Start Listening":**
-   - Grant microphone permission when prompted
-   - A screen-share dialog will open — select the tab or window containing the meeting (Zoom, Teams, Meet, etc.) and **check "Share tab audio"**
-6. **Watch real-time insights appear** in the right panel as the conversation develops — commitments are flagged, contradictions are surfaced, suggested questions appear.
-7. **Use the query box** at any time to ask questions — e.g. *"What did their last earnings call say about budget?"* — the system queries both your pre-meeting research and the live transcript.
-8. **Click "End Meeting & Generate Recap"** when the meeting concludes. The system stops recording and navigates to the recap page.
-9. **Review the recap** — copy the follow-up email draft, review action items with owners, and submit the outcome form so the meeting label is saved.
+| Command | What it does |
+|---|---|
+| `npm run dev` | Start the dev server |
+| `npm run build` / `npm start` | Production build and server |
+| `npm test` | Run the Vitest suite in `tests/` |
+| `npm run lint` | ESLint (Next.js rules) |
 
 ---
 
-## Roadmap
+## Using it
 
-### Near-term — Anthropic Claude Migration
-All agent code contains `// [ANTHROPIC - RESTORE LATER]` comment blocks with the original Claude implementation. The migration is a search-and-uncomment operation.
-
-- [ ] Restore Anthropic Claude Sonnet (search `ANTHROPIC - RESTORE LATER` to see all switch points)
-- [ ] Enable prompt caching — `cache_control` breakpoints are pre-positioned for 60–80% cost reduction on live analysis calls
-- [ ] Restore `tool_use` structured output for stronger schema guarantees than JSON mode
-
-### V2 — Production Architecture
-- [ ] Neo4j for knowledge graph (replace JSON file store)
-- [ ] Cohere Rerank API (replace LLM-as-reranker)
-- [ ] Redis for `ConversationState` (enables multi-instance horizontal scaling)
-- [ ] Zoom and Google Meet webhook integration (eliminate manual audio routing)
-- [ ] Salesforce / HubSpot CRM integration (auto-populate setup from deal data)
-- [ ] User authentication and multi-tenant support
-
-### V3 — Intelligence Layer
-- [ ] Fine-tune on negotiation outcomes (pipeline ready, needs 200+ labelled outcomes)
-- [ ] Industry-specific negotiation models (SaaS contracts, procurement, M&A)
-- [ ] Longitudinal relationship intelligence (track counterparty across all meetings over time)
-- [ ] Outcome prediction model ("based on their signals so far, likelihood of closing is ~X%")
+1. **Set up a meeting.** Enter the counterparty and your goal. Add your walk-away point if you have one, so the live coach can warn you. Upload any documents.
+2. **Read the brief** on the left of the meeting page while research and strategy stream in. Rehearse from there if you want a practice run.
+3. **Start listening** when the call begins. Announce the recording and confirm consent, allow the microphone, then pick the meeting tab and tick **Share tab audio**.
+4. **Watch the coaching**, the deal sheet and the commitment log as you talk. Pop out the overlay if you want it beside the call, and use the ask box for quick questions.
+5. **End the meeting** to generate the recap. Copy the follow-up email, export action items, and log how it went.
 
 ---
 
-## Known Limitations (Prototype)
+## Known limitations
 
-This is an honest assessment — the architecture decisions are made with production migration in mind:
-
-- **LLM Provider**: Using Groq (free tier) instead of Anthropic Claude. Strategy generation occasionally hits the 12k TPM rate limit on complex research sessions. All Claude code is preserved in comments — see `// [ANTHROPIC - RESTORE LATER]`.
-- **Embeddings**: Falls back to hash-based local embeddings if `OPENAI_API_KEY` is unavailable. Functional for development but degrades retrieval quality vs. real semantic embeddings.
-- **Knowledge Graph**: JSON file-based, not a real graph database. Queryable for the prototype, but should migrate to Neo4j for production to enable proper relationship traversal.
-- **ConversationState**: In-memory per-request. State is lost on server restart. Redis needed for multi-instance production deployments.
-- **Audio**: Requires Chrome. Firefox and Safari do not support `getDisplayMedia` with system audio. No fallback for those browsers.
-- **Speaker Diarization**: Deepgram returns generic `Speaker 0` / `Speaker 1` labels. The user must manually assign which speaker is "Me" vs. "Counterparty" via the in-meeting toggle.
-
----
-
-## Why This Architecture
-
-The multi-agent approach is deliberate: a single large prompt that attempts research, strategy, and live monitoring simultaneously would hit context limits, be impossible to debug, and would fail completely if any one capability failed. Separating agents means each can be developed, tested, and swapped independently — the Research Agent already has a Tavily implementation and a fallback path, and the Strategy Agent can be swapped between Groq and Claude with three lines of code.
-
-RAG is used instead of stuffing context because counterparty research grows across multiple meetings. A company you've negotiated with three times has accumulated research, past meeting recaps, and outcome data — that cannot fit in a context window, but it can be retrieved relevantly at query time. The per-meeting ChromaDB collection isolation means that retrieval is always scoped: asking "what did they say about budget?" during one meeting will only retrieve context from that meeting and prior meetings with that same counterparty.
-
-The outcome collection pipeline exists now — before there are enough data points to actually use it — because the cost of not collecting structured labels during a demo is permanent data loss. Fine-tuning on 200+ real negotiation outcomes (strategy recommended → outcome achieved / not achieved) would produce a model that genuinely understands negotiation dynamics, not just one that was trained on general internet text.
-
----
-
-## License
-
-MIT — see [LICENSE](LICENSE) for details.
+- **Single user.** One shared password; no accounts or teams.
+- **Storage is local.** JSON files under `data/` and live session state in memory don't suit serverless or multi-instance hosting. A real database is the next step.
+- **Only the current meeting lives in the browser.** Starting a new setup replaces the previous one. Past meetings only appear on the home page once you've logged an outcome.
+- **Chrome only** for tab audio capture.
+- **Speaker labels** come from Deepgram diarization. Choose which speaker is you on the live screen.
+- **Reranking uses Claude**, not a dedicated cross-encoder, which costs more at high volume.

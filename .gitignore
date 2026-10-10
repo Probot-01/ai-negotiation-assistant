@@ -27,6 +27,7 @@ yarn-error.log*
 
 # local env files
 .env*.local
+.env
 
 # vercel
 .vercel
@@ -41,9 +42,20 @@ chroma/
 # meeting data — never commit real negotiation data
 data/graphs/*.json
 data/outcomes/*.json
+data/consent/*.json
+data/activity/*.json
 
 # scratch and test files
 scratch/
 test_openai.js
 scratch-test.js
 strategy_raw.json
+data/usage/*.json
+
+# paid eval reports (npm run eval)
+evals/results/
+
+# playwright (npm run test:e2e)
+/test-results/
+/playwright-report/
+/blob-report/

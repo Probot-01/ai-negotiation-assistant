@@ -18,6 +18,7 @@ export const metadata: Metadata = {
 };
 
 import { MeetingProvider } from "@/lib/context/MeetingContext";
+import SiteHeader from "@/components/SiteHeader";
 
 export default function RootLayout({
   children,
@@ -27,7 +28,13 @@ export default function RootLayout({
   return (
     <html lang="en" suppressHydrationWarning>
       <body>
-        <MeetingProvider>{children}</MeetingProvider>
+        <a href="#main-content" className="sr-only focus:not-sr-only focus:fixed focus:left-4 focus:top-4 focus:z-50 focus:rounded focus:bg-white focus:px-3 focus:py-2 focus:text-black">
+          Skip to content
+        </a>
+        <MeetingProvider>
+          <SiteHeader />
+          <div id="main-content">{children}</div>
+        </MeetingProvider>
       </body>
     </html>
   );
