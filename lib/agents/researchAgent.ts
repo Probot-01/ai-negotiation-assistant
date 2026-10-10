@@ -1,126 +1,133 @@
-import groq, { groqWithRetry } from '@/lib/groqClient'
+import { SMART_MODEL, generateJson } from '@/lib/llm'
 import { ingestDocument } from '@/lib/rag/retrieve'
-import { MeetingSetup, ResearchSummary } from '@/types/meeting'
+import { UNTRUSTED_DATA_RULES, fenceUntrusted } from '@/lib/prompts/untrusted'
+import { buildResearchQueries, searchAll, type TopicSource } from '@/lib/research/tavily'
+import { resolveSourceLabels, sourceLabel } from '@/lib/research/citations'
+import type { MeetingSetup } from '@/types/meeting'
+import type { ResearchFinding, ResearchSource, ResearchSummary } from '@/types/research'
+
+const MAX_FINDINGS = 10
+
+const FINDINGS_SCHEMA = {
+  type: 'object',
+  properties: {
+    findings: {
+      type: 'array',
+      items: {
+        type: 'object',
+        properties: {
+          claim: { type: 'string' },
+          sources: { type: 'array', items: { type: 'string' }, description: 'Labels of the sources that state this, e.g. ["S2"]' },
+          confidence: { type: 'string', enum: ['high', 'medium', 'low'] }
+        },
+        required: ['claim', 'sources', 'confidence'],
+        additionalProperties: false
+      }
+    },
+    gaps: { type: 'array', items: { type: 'string' } }
+  },
+  required: ['findings', 'gaps'],
+  additionalProperties: false
+}
+
+const SYSTEM_PROMPT = `You are a research analyst preparing someone for a business negotiation. You extract specific, verifiable facts from the sources provided and nothing else.
+
+Rules:
+- Every finding must be stated in at least one of the sources, and must list the labels of those sources (e.g. ["S2", "S5"]). Never state a fact no source supports.
+- Prefer facts that change negotiating power: budget and financial pressure, funding, layoffs or hiring, leadership changes, pricing, competitors, deadlines, strategic priorities, and anything about the named contact.
+- confidence: high when several credible or recent sources agree; medium for a single credible source; low for old, vague or promotional sources.
+- gaps: name the areas a negotiator would want covered that the sources say nothing useful about.
+
+${UNTRUSTED_DATA_RULES}`
+
+export function buildFindingsPrompt(setup: MeetingSetup, sources: TopicSource[], emptyTopics: string[]): string {
+  const blocks = sources
+    .map((s, i) => fenceUntrusted(s.snippet, {
+      id: sourceLabel(i),
+      topic: s.topic,
+      title: s.title,
+      url: s.url,
+      published: s.publishedDate,
+    }))
+    .join('\n\n')
+
+  return `Meeting: ${setup.userCompany} is negotiating with ${setup.counterpartyCompany}${setup.counterpartyContact ? ` (contact: ${setup.counterpartyContact}, ${setup.counterpartyRole})` : ''} about "${setup.meetingTopic}".
+
+Extract up to ${MAX_FINDINGS} of the most negotiation-relevant facts about ${setup.counterpartyCompany}${setup.counterpartyContact ? ` and ${setup.counterpartyContact}` : ''}, most important first.
+${emptyTopics.length ? `\nThese searches returned nothing, so list them as gaps unless other sources cover them: ${emptyTopics.join('; ')}.\n` : ''}
+SOURCES:
+${blocks}`
+}
+
+/** Maps model output onto real source ids, dropping findings that cite no real source. */
+export function toFindings(
+  raw: { claim: string; sources: string[]; confidence: ResearchFinding['confidence'] }[],
+  sources: ResearchSource[]
+): ResearchFinding[] {
+  const ids = sources.map(s => s.id)
+  return raw
+    .map(f => ({
+      claim: f.claim.trim(),
+      supportingSourceIds: resolveSourceLabels(f.sources, ids),
+      confidence: f.confidence,
+    }))
+    .filter(f => f.claim.length > 0 && f.supportingSourceIds.length > 0)
+    .slice(0, MAX_FINDINGS)
+}
 
 export class ResearchAgent {
   async run(setup: MeetingSetup, meetingId: string): Promise<ResearchSummary> {
-    // Step 1 — Run 3 fixed Tavily searches
-    const queries = [
-      `${setup.counterpartyCompany} latest news 2024 2025`,
-      `${setup.counterpartyCompany} financial results business strategy`,
-      `${setup.counterpartyCompany} ${setup.meetingTopic}`,
-    ]
+    // Step 1: all searches in parallel
+    const { sources: topicSources, emptyTopics } = await searchAll(buildResearchQueries(setup))
 
-    const allSources: any[] = []
-
-    for (const query of queries) {
-      try {
-        const res = await fetch('https://api.tavily.com/search', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            api_key: process.env.TAVILY_API_KEY,
-            query,
-            search_depth: 'basic',
-            max_results: 4
-          })
-        })
-
-        if (!res.ok) {
-          const errText = await res.text()
-          console.error('[ResearchAgent] Tavily error:', res.status, errText)
-          continue
-        }
-
-        const data = await res.json()
-
-        if (data.results) {
-          allSources.push(...data.results.map((r: any) => ({
-            id: crypto.randomUUID(),
-            title: r.title,
-            url: r.url,
-            snippet: r.content || r.snippet || '',
-            sourceType: 'news' as const
-          })))
-        }
-
-        // Small delay between searches to avoid Tavily rate limits
-        await new Promise(r => setTimeout(r, 500))
-
-      } catch (err) {
-        console.error('[ResearchAgent] Search failed for query:', query, err)
-      }
+    if (topicSources.length === 0) {
+      throw new Error('All web searches failed or returned nothing — check TAVILY_API_KEY')
     }
 
-    if (allSources.length === 0) {
-      throw new Error('All Tavily searches failed — check TAVILY_API_KEY')
-    }
+    const sources: ResearchSource[] = topicSources.map(s => ({
+      id: s.id,
+      title: s.title,
+      url: s.url,
+      snippet: s.snippet,
+      ...(s.publishedDate ? { publishedDate: s.publishedDate } : {}),
+      sourceType: s.sourceType,
+    }))
 
-    // Step 2 — Ingest sources into vector store
-    try {
-      const combinedText = allSources
-        .map(s => `${s.title}\n${s.snippet}`)
-        .join('\n\n')
-
-      await ingestDocument(meetingId, combinedText, {
-        sourceId: crypto.randomUUID(),
+    // Step 2 and 3 run together: index each source for live retrieval while Claude extracts findings.
+    const ingest = Promise.allSettled(
+      sources.map(s => ingestDocument(meetingId, `${s.title}\n${s.snippet}`, {
+        sourceId: s.id,
         sourceType: 'research',
-        sourceDate: new Date().toISOString()
-      })
-    } catch (err) {
-      console.error('[ResearchAgent] Ingest failed (non-fatal):', err)
-      // Don't throw — research can still work without RAG storage
-    }
+        sourceDate: s.publishedDate ?? new Date().toISOString(),
+      }))
+    ).then(results => {
+      const failed = results.filter(r => r.status === 'rejected').length
+      if (failed > 0) console.error(`[ResearchAgent] ${failed}/${results.length} sources failed to index (non-fatal)`)
+    })
 
-    // Step 3 — Extract structured findings with Groq
-    let findings = []
+    let findings: ResearchFinding[] = []
+    let gaps: string[] = [...emptyTopics]
     try {
-      const sourcesText = allSources
-        .map(s => `SOURCE: ${s.title}\nURL: ${s.url}\nCONTENT: ${s.snippet}`)
-        .join('\n---\n')
-
-      const response = await groqWithRetry({
-        model: 'llama-3.3-70b-versatile',
-        messages: [
-          {
-            role: 'system',
-            content: `You extract key facts from business research sources. 
-Return ONLY a JSON array, no markdown, no explanation.
-Each item: { "claim": "specific fact", "confidence": "high"|"medium"|"low" }`
-          },
-          {
-            role: 'user',
-            content: `Extract the 5 most important facts about 
-${setup.counterpartyCompany} relevant to a negotiation about 
-${setup.meetingTopic}.\n\nSOURCES:\n${sourcesText}`
-          }
-        ],
-        max_tokens: 1000,
-        temperature: 0.1,
-        response_format: { type: 'json_object' }
+      const result = await generateJson<{
+        findings: { claim: string; sources: string[]; confidence: ResearchFinding['confidence'] }[]
+        gaps: string[]
+      }>({
+        label: 'ResearchAgent',
+        model: SMART_MODEL,
+        effort: 'low',
+        system: SYSTEM_PROMPT,
+        prompt: buildFindingsPrompt(setup, topicSources, emptyTopics),
+        schema: FINDINGS_SCHEMA,
       })
-
-      const raw = response.choices[0].message.content || '[]'
-
-      // Handle both array and object responses
-      const parsed = JSON.parse(raw)
-      const parsedFindings = Array.isArray(parsed) ? parsed : (parsed.findings || [])
-      findings.push(...parsedFindings)
-
+      findings = toFindings(result.findings, sources)
+      gaps = Array.from(new Set([...result.gaps, ...emptyTopics].map(g => g.trim()).filter(Boolean)))
     } catch (err) {
       console.error('[ResearchAgent] Findings extraction failed:', err)
-      // Non-fatal — return sources without findings
+      gaps.push('Key facts could not be extracted from the sources; read them directly below.')
     }
 
-    return {
-      sources: allSources,
-      findings: findings.map((f: any) => ({
-        claim: f.claim || f.fact || String(f),
-        supportingSourceIds: [],
-        confidence: f.confidence || 'medium'
-      })),
-      entitiesFound: [],
-      gaps: []
-    }
+    await ingest
+
+    return { sources, findings, entitiesFound: [], gaps }
   }
 }

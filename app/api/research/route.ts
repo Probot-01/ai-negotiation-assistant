@@ -1,6 +1,7 @@
 import { NextRequest } from "next/server";
 import { Orchestrator } from "@/lib/agents/orchestrator";
-import { MeetingSetupSchema, type MeetingSetup } from "@/types/meeting";
+import { MeetingSetupSchema } from "@/types/meeting";
+import { withMeeting } from "@/lib/observability/usage";
 
 export const runtime = "nodejs";
 export const maxDuration = 120; // Allow 2 minutes for full pipeline
@@ -37,7 +38,8 @@ export async function POST(req: NextRequest) {
         };
 
         try {
-          await orchestrator.prepareMeetingBrief(setup, meetingId, onProgress);
+          // Every research and brief call counts toward this meeting's cost total.
+          await withMeeting(meetingId, () => orchestrator.prepareMeetingBrief(setup, meetingId, onProgress));
           closed = true;
           controller.close();
         } catch (error) {
