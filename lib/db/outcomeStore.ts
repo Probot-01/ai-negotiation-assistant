@@ -3,6 +3,7 @@ import path from "path";
 import type { MeetingSetup } from "@/types/meeting";
 import type { StrategyBrief } from "@/types/strategy";
 import type { MeetingRecap } from "@/types/recap";
+import { meetingDataPath } from "@/lib/security/meetingId";
 
 /**
  * This is the foundation of the long-term competitive moat. Every other part of this system 
@@ -19,6 +20,8 @@ export interface OutcomeRecord {
   setup: MeetingSetup;
   strategy: StrategyBrief;
   recap: MeetingRecap;
+  /** The user ticked the opt-in to let this outcome improve future recommendations. */
+  allowTraining: boolean;
   timestamp: string;
 }
 
@@ -33,6 +36,7 @@ export function saveOutcome(
     setup: MeetingSetup;
     strategy: StrategyBrief;
     recap: MeetingRecap;
+    allowTraining: boolean;
   }
 ): void {
   if (!fs.existsSync(OUTCOMES_DIR)) {
@@ -45,7 +49,7 @@ export function saveOutcome(
     timestamp: new Date().toISOString(),
   };
 
-  const filePath = path.join(OUTCOMES_DIR, `${meetingId}.json`);
+  const filePath = meetingDataPath("outcomes", meetingId);
   fs.writeFileSync(filePath, JSON.stringify(record, null, 2), "utf8");
 }
 
@@ -77,7 +81,8 @@ export function exportTrainingDataset(): {
   output: string;
   label: "success" | "partial" | "failure";
 }[] {
-  const outcomes = getAllOutcomes();
+  // Only outcomes the user explicitly opted in. Records saved before the opt-in existed have no flag and are excluded.
+  const outcomes = getAllOutcomes().filter((record) => record.allowTraining === true);
   
   return outcomes.map((record) => {
     const input = `

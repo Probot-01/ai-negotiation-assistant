@@ -1,16 +1,21 @@
 import { NextRequest, NextResponse } from "next/server";
 import { ingestDocument } from "@/lib/rag/retrieve";
 import { saveOutcome } from "@/lib/db/outcomeStore";
+import { isValidMeetingId } from "@/lib/security/meetingId";
 
 export const runtime = "nodejs";
 export const maxDuration = 60;
 
 export async function POST(req: NextRequest) {
   try {
-    const { meetingId, achievedGoal, finalOutcome, whatToImprove, setup, strategy, recap } = await req.json();
+    const { meetingId, achievedGoal, finalOutcome, whatToImprove, setup, strategy, recap, allowTraining } = await req.json();
 
     if (!meetingId || !achievedGoal || !setup || !strategy || !recap) {
       return NextResponse.json({ error: "Missing required fields" }, { status: 400 });
+    }
+
+    if (!isValidMeetingId(meetingId)) {
+      return NextResponse.json({ error: "Invalid meetingId" }, { status: 400 });
     }
 
     // This outcome data explicitly links "successful tactics" to "final outcomes" 
@@ -34,7 +39,8 @@ What To Do Differently Next Time: ${whatToImprove || "Not provided"}
       lessonsLearned: whatToImprove || "",
       setup,
       strategy,
-      recap
+      recap,
+      allowTraining: allowTraining === true
     });
 
     return NextResponse.json({ success: true });
