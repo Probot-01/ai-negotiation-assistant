@@ -1,4 +1,4 @@
-'use server'
+// Server-only library module (no 'use server': that would expose every export as a callable server action).
 
 // [OPENAI - RESTORE LATER]
 // import OpenAI from "openai";
@@ -16,15 +16,15 @@
 // }
 
 // [LOCAL EMBEDDING - TEMPORARY]
-import { pipeline } from '@xenova/transformers';
+import { pipeline, type FeatureExtractionPipeline } from '@xenova/transformers';
+import type { DocumentChunk } from '@/types/chunk';
 
 const BATCH_SIZE = 100;
-const MAX_RETRIES = 3;
 
-let _embedder: any = null;
-async function getEmbedder() {
+let _embedder: FeatureExtractionPipeline | null = null;
+async function getEmbedder(): Promise<FeatureExtractionPipeline> {
   if (!_embedder) {
-    _embedder = await pipeline('feature-extraction', 'Xenova/all-MiniLM-L6-v2');
+    _embedder = (await pipeline('feature-extraction', 'Xenova/all-MiniLM-L6-v2')) as FeatureExtractionPipeline;
   }
   return _embedder;
 }
@@ -32,7 +32,7 @@ async function getEmbedder() {
 /**
  * Helper with exponential backoff for a single batch
  */
-async function embedBatchWithRetry(texts: string[], attempt = 1): Promise<number[][]> {
+async function embedBatchWithRetry(texts: string[]): Promise<number[][]> {
   // [OPENAI - RESTORE LATER]
   // const client = getOpenAIClient();
   // try {

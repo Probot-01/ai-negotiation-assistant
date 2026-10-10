@@ -8,6 +8,7 @@
 import fs from "fs";
 import path from "path";
 import type { ExtractedEntity } from "@/types/entity";
+import { meetingDataPath } from "@/lib/security/meetingId";
 
 export interface Edge {
   fromEntityId: string;
@@ -22,7 +23,7 @@ export interface GraphData {
 }
 
 function getGraphFilePath(meetingId: string): string {
-  return path.join(process.cwd(), "data", "graphs", `${meetingId}.json`);
+  return meetingDataPath("graphs", meetingId);
 }
 
 function loadGraph(meetingId: string): GraphData {

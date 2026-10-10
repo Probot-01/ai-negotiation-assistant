@@ -1,56 +1,12 @@
-// [ANTHROPIC - RESTORE LATER]
-// import Anthropic from "@anthropic-ai/sdk";
-// let _client: Anthropic | null = null;
-// function getAnthropicClient(): Anthropic {
-//   if (!_client) {
-//     _client = new Anthropic({ apiKey: process.env.ANTHROPIC_API_KEY });
-//   }
-//   return _client;
-// }
-
-// [GROQ - TEMPORARY]
-import groq, { groqWithRetry } from '@/lib/groqClient'
-
+import { SMART_MODEL, generateJson } from "@/lib/llm";
 import type { MeetingSetup } from "@/types/meeting";
 import type { ResearchSummary } from "@/types/research";
-import type { StrategyBrief } from "@/types/strategy";
+import { StrategyBriefSchema, type StrategyBrief } from "@/types/strategy";
 import { STRATEGY_SYSTEM_PROMPT, STRATEGY_USER_PROMPT } from "@/lib/prompts/strategyAgent";
+import { fenceUntrusted } from "@/lib/prompts/untrusted";
+import { findingLabel, sourceLabel } from "@/lib/research/citations";
 
-// [ANTHROPIC - RESTORE LATER]
-// const GENERATE_STRATEGY_TOOL: Anthropic.Tool = {
-//   name: "generate_strategy",
-//   description: "Generates a structured negotiation strategy brief.",
-//   input_schema: {
-//     type: "object",
-//     properties: {
-//       situationAnalysis: { type: "string" },
-//       theirLikelyPosition: { type: "string" },
-//       theirConstraints: { type: "array", items: { type: "string" } },
-//       ourLeveragePoints: { type: "array", items: { type: "string" } },
-//       recommendedStrategy: { type: "string" },
-//       suggestedQuestions: {
-//         type: "array",
-//         items: { type: "string" },
-//         description: "Exactly 5 open-ended questions ordered by importance",
-//       },
-//       redFlags: { type: "array", items: { type: "string" } },
-//       batnaReminder: { type: "string" }
-//     },
-//     required: [
-//       "situationAnalysis",
-//       "theirLikelyPosition",
-//       "theirConstraints",
-//       "ourLeveragePoints",
-//       "recommendedStrategy",
-//       "suggestedQuestions",
-//       "redFlags",
-//       "batnaReminder"
-//     ]
-//   }
-// };
-
-// [GROQ - TEMPORARY]
-const GROQ_SCHEMA = {
+const STRATEGY_SCHEMA = {
   type: "object",
   properties: {
     situationAnalysis: { type: "string" },
@@ -58,7 +14,11 @@ const GROQ_SCHEMA = {
     theirConstraints: { type: "array", items: { type: "string" } },
     ourLeveragePoints: { type: "array", items: { type: "string" } },
     recommendedStrategy: { type: "string" },
-    suggestedQuestions: { type: "array", items: { type: "string" } },
+    suggestedQuestions: {
+      type: "array",
+      items: { type: "string" },
+      description: "Exactly 5 open-ended questions ordered by importance",
+    },
     redFlags: { type: "array", items: { type: "string" } },
     batnaReminder: { type: "string" }
   },
@@ -66,94 +26,103 @@ const GROQ_SCHEMA = {
     "situationAnalysis", "theirLikelyPosition", "theirConstraints",
     "ourLeveragePoints", "recommendedStrategy", "suggestedQuestions",
     "redFlags", "batnaReminder"
-  ]
+  ],
+  additionalProperties: false
 };
+
+/**
+ * Research as the model sees it: findings labelled F1.. (what the brief cites),
+ * each fenced because it was distilled from web pages. If extraction produced
+ * no findings, the raw sources are shown instead so the brief still has material.
+ */
+export function formatResearchForPrompt(research: ResearchSummary): string {
+  const titles = new Map(research.sources.map((s) => [s.id, s.publishedDate ? `${s.title} (${s.publishedDate.slice(0, 10)})` : s.title]));
+  const parts: string[] = [];
+
+  if (research.findings.length > 0) {
+    parts.push("FINDINGS (cite these as [F1], [F2], ...):");
+    research.findings.forEach((f, i) => {
+      parts.push(fenceUntrusted(f.claim, {
+        id: findingLabel(i),
+        confidence: f.confidence,
+        sources: f.supportingSourceIds.map((id) => titles.get(id)).filter(Boolean).join("; "),
+      }));
+    });
+  } else if (research.sources.length > 0) {
+    parts.push("No findings were extracted, so there is nothing to cite. Raw sources for context:");
+    research.sources.forEach((s, i) => {
+      parts.push(fenceUntrusted(s.snippet, { id: sourceLabel(i), title: s.title, published: s.publishedDate }));
+    });
+  } else {
+    parts.push("No web research is available for this meeting. Base the brief on the meeting setup and say clearly where research would have helped.");
+  }
+
+  if (research.gaps.length > 0) {
+    parts.push(`\nNOT COVERED BY RESEARCH: ${research.gaps.join("; ")}`);
+  }
+  return parts.join("\n\n");
+}
+
+/** Last-resort cleanup so a brief that still fails validation never shows "undefined". */
+export function normaliseBrief(input: Record<string, unknown>): StrategyBrief {
+  const text = (v: unknown, fallback: string) => (typeof v === "string" && v.trim() ? v.trim() : fallback);
+  const list = (v: unknown) => (Array.isArray(v) ? v.filter((x): x is string => typeof x === "string" && x.trim().length > 0).map((x) => x.trim()) : []);
+  const missing = "Not generated — try regenerating the brief.";
+  const questions = list(input.suggestedQuestions).slice(0, 5);
+  return {
+    situationAnalysis: text(input.situationAnalysis, missing),
+    theirLikelyPosition: text(input.theirLikelyPosition, missing),
+    theirConstraints: list(input.theirConstraints).slice(0, 8),
+    ourLeveragePoints: list(input.ourLeveragePoints).slice(0, 8),
+    recommendedStrategy: text(input.recommendedStrategy, missing),
+    suggestedQuestions: [0, 1, 2, 3, 4].map((i) => questions[i] ?? "") as StrategyBrief["suggestedQuestions"],
+    redFlags: list(input.redFlags),
+    batnaReminder: text(input.batnaReminder, missing),
+  };
+}
+
+/** Trims harmless overshoot (e.g. 6 questions) so it does not cost a retry. */
+function trimOvershoot(input: Record<string, unknown>): Record<string, unknown> {
+  const out = { ...input };
+  if (Array.isArray(out.suggestedQuestions)) out.suggestedQuestions = out.suggestedQuestions.slice(0, 5);
+  if (Array.isArray(out.theirConstraints)) out.theirConstraints = out.theirConstraints.slice(0, 8);
+  if (Array.isArray(out.ourLeveragePoints)) out.ourLeveragePoints = out.ourLeveragePoints.slice(0, 8);
+  return out;
+}
+
+function describeIssues(error: { issues: { path: PropertyKey[]; message: string }[] }): string {
+  return error.issues.map((i) => `- ${i.path.map(String).join(".") || "(root)"}: ${i.message}`).join("\n");
+}
 
 export class StrategyAgent {
   async run(setup: MeetingSetup, research: ResearchSummary): Promise<StrategyBrief> {
-    // [GROQ TPM LIMIT] Free tier = 12k tokens/min. Truncate research to stay safe.
-    // [ANTHROPIC - RESTORE LATER] Remove truncation when switching back to Claude
-    const truncatedResearch = {
-      ...research,
-      sources: research.sources.slice(0, 5).map(s => ({
-        id: s.id,
-        title: s.title,
-        url: s.url,
-        snippet: s.snippet?.slice(0, 300), // cap each snippet at 300 chars
-        sourceType: s.sourceType,
-      })),
-      findings: research.findings.slice(0, 8), // cap at 8 findings
-      entitiesFound: research.entitiesFound?.slice(0, 5) ?? [],
-    };
-
     const userPrompt = STRATEGY_USER_PROMPT
       .replace("{setup}", JSON.stringify(setup, null, 2))
-      .replace("{research}", JSON.stringify(truncatedResearch, null, 2));
+      .replace("{research}", formatResearchForPrompt(research));
 
-    // [ANTHROPIC - RESTORE LATER]
-    // const client = getAnthropicClient();
-    // const response = await client.messages.create({
-    //   model: "claude-3-5-sonnet-20241022",
-    //   max_tokens: 4096,
-    //   temperature: 0.2, // low temp for strategic accuracy
-    //   system: STRATEGY_SYSTEM_PROMPT,
-    //   messages: [{ role: "user", content: userPrompt }],
-    //   tools: [GENERATE_STRATEGY_TOOL],
-    //   tool_choice: { type: "tool", name: "generate_strategy" }
-    // });
-    // const toolUseBlock = response.content.find((block) => block.type === "tool_use");
-    // if (!toolUseBlock || toolUseBlock.type !== "tool_use") {
-    //   throw new Error("Claude did not return a tool_use block for StrategyAgent.");
-    // }
-    // const input = toolUseBlock.input as Record<string, unknown>;
+    const generate = (prompt: string) =>
+      generateJson<Record<string, unknown>>({
+        label: "StrategyAgent",
+        model: SMART_MODEL,
+        effort: "medium",
+        system: STRATEGY_SYSTEM_PROMPT,
+        prompt,
+        schema: STRATEGY_SCHEMA,
+      });
 
-    // [GROQ - TEMPORARY] JSON mode replaces tool_use, with rate-limit retry
-    const response = await groqWithRetry({
-      model: 'llama-3.3-70b-versatile',
-      messages: [
-        {
-          role: 'system',
-          content: `${STRATEGY_SYSTEM_PROMPT}\n\nCRITICAL: Respond with ONLY valid JSON. No markdown, no backticks, no explanation. Raw JSON only matching this structure: ${JSON.stringify(GROQ_SCHEMA)}`
-        },
-        { role: 'user', content: userPrompt }
-      ],
-      max_tokens: 4096,
-      temperature: 0.2,
-      response_format: { type: 'json_object' }
-    });
+    const first = trimOvershoot(await generate(userPrompt));
+    const firstCheck = StrategyBriefSchema.safeParse(first);
+    if (firstCheck.success) return firstCheck.data as StrategyBrief;
 
-    const raw = response.choices[0].message.content || "{}";
-    let input: Record<string, unknown> = {};
-    try {
-      input = JSON.parse(raw);
-    } catch (e) {
-      console.error('[GROQ] JSON parse failed, raw response:', raw);
-    }
+    // One retry with the validation errors fed back.
+    console.warn("[StrategyAgent] Brief failed validation, retrying once:", describeIssues(firstCheck.error));
+    const second = trimOvershoot(await generate(
+      `${userPrompt}\n\nYour previous brief failed these checks. Produce a complete brief that fixes them:\n${describeIssues(firstCheck.error)}`
+    ));
+    const secondCheck = StrategyBriefSchema.safeParse(second);
+    if (secondCheck.success) return secondCheck.data as StrategyBrief;
 
-    try {
-      require('fs').writeFileSync('scratch/strategy_raw.json', JSON.stringify(input, null, 2));
-    } catch (e) { }
-
-    // Type coercion to ensure it matches StrategyBrief at runtime.
-    return {
-      situationAnalysis: String(input.situationAnalysis),
-      theirLikelyPosition: String(input.theirLikelyPosition),
-      theirConstraints: Array.isArray(input.theirConstraints) ? input.theirConstraints.map(String) : [],
-      ourLeveragePoints: Array.isArray(input.ourLeveragePoints) ? input.ourLeveragePoints.map(String) : [],
-      recommendedStrategy: String(input.recommendedStrategy),
-      suggestedQuestions: (() => {
-        const qs = input.suggestedQuestions || input.questions || input.suggested_questions || input.tacticalQuestions || [];
-        const qList = Array.isArray(qs) ? qs : [];
-        return [
-          String(qList[0] || "?"),
-          String(qList[1] || "?"),
-          String(qList[2] || "?"),
-          String(qList[3] || "?"),
-          String(qList[4] || "?"),
-        ] as [string, string, string, string, string];
-      })(),
-      redFlags: Array.isArray(input.redFlags) ? input.redFlags.map(String) : [],
-      batnaReminder: String(input.batnaReminder),
-    };
+    console.warn("[StrategyAgent] Brief still failed validation, using it with gaps filled:", describeIssues(secondCheck.error));
+    return normaliseBrief(second);
   }
 }

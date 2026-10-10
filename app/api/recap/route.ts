@@ -1,27 +1,40 @@
 import { NextRequest, NextResponse } from "next/server";
 import { RecapAgent } from "@/lib/agents/RecapAgent";
 import { ingestDocument } from "@/lib/rag/retrieve";
+import { isRateLimitError } from "@/lib/llm";
 import type { MeetingSetup } from "@/types/meeting";
 import type { StrategyBrief } from "@/types/strategy";
 import type { Commitment } from "@/types/commitment";
+import { isValidMeetingId } from "@/lib/security/meetingId";
+import { UsageCapError, withMeeting } from "@/lib/observability/usage";
+import { z } from "zod";
 
 export const runtime = "nodejs";
-export const maxDuration = 60;
+export const maxDuration = 300; // long transcripts can take a few minutes
+
+/** ~2 MB of text: many hours of speech, and well inside Claude's context window. */
+const MAX_TRANSCRIPT_CHARS = 2_000_000;
+
+const RecapRequestSchema = z.object({
+  meetingId: z.string().refine(isValidMeetingId, "Invalid meetingId"),
+  setup: z.record(z.string(), z.unknown()),
+  fullTranscript: z.string().max(MAX_TRANSCRIPT_CHARS).optional().default(""),
+  strategy: z.record(z.string(), z.unknown()),
+  commitments: z.array(z.record(z.string(), z.unknown())).max(500).optional().default([]),
+  /** The meeting's date (YYYY-MM-DD) in the user's time zone, for turning "Friday" into a date. */
+  meetingDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional(),
+});
 
 export async function POST(req: NextRequest) {
   try {
-    const body = await req.json();
-    const { meetingId, setup, fullTranscript, strategy, commitments } = body as {
-      meetingId: string;
-      setup: MeetingSetup;
-      fullTranscript: string;
-      strategy: StrategyBrief;
-      commitments: Commitment[];
-    };
-
-    if (!meetingId || !setup || !strategy) {
-      return NextResponse.json({ error: "Missing required fields" }, { status: 400 });
+    const parsedBody = RecapRequestSchema.safeParse(await req.json().catch(() => null));
+    if (!parsedBody.success) {
+      return NextResponse.json({ error: "Missing or invalid fields", details: parsedBody.error.flatten() }, { status: 400 });
     }
+    const { meetingId, fullTranscript, meetingDate } = parsedBody.data;
+    const setup = parsedBody.data.setup as unknown as MeetingSetup;
+    const strategy = parsedBody.data.strategy as unknown as StrategyBrief;
+    const commitments = parsedBody.data.commitments as unknown as Commitment[];
 
     if (!fullTranscript || fullTranscript.length < 10) {
       return NextResponse.json(
@@ -31,7 +44,7 @@ export async function POST(req: NextRequest) {
     }
 
     const agent = new RecapAgent();
-    const recap = await agent.run(setup, fullTranscript, strategy, commitments);
+    const recap = await withMeeting(meetingId, () => agent.run(setup, fullTranscript, strategy, commitments, meetingDate));
 
     // This enables future meetings with this same counterparty to retrieve history from this meeting via RAG — 
     // 'what did they say about budget in the last meeting?' becomes answerable.
@@ -56,10 +69,10 @@ ${fullTranscript}
     `.trim();
 
     try {
-      await ingestDocument(meetingId, ingestContent, {
+      await withMeeting(meetingId, () => ingestDocument(meetingId, ingestContent, {
         sourceType: "recap",
         sourceDate: new Date().toISOString()
-      });
+      }));
     } catch (dbErr) {
       console.error("[/api/recap] Failed to ingest recap into ChromaDB (non-fatal):", dbErr);
     }
@@ -67,11 +80,12 @@ ${fullTranscript}
     return NextResponse.json(recap);
   } catch (error) {
     console.error("[/api/recap] Error:", error);
-    const msg = error instanceof Error ? error.message.toLowerCase() : String(error).toLowerCase();
-    
-    if (msg.includes("rate limit") || msg.includes("429") || msg.includes("413") || msg.includes("overwhelmed")) {
+    if (error instanceof UsageCapError) {
+      return NextResponse.json({ error: error.message }, { status: 402 });
+    }
+    if (isRateLimitError(error)) {
       return NextResponse.json(
-        { error: "Groq's 12k TPM rate limit was reached. Please wait 60 seconds for the bucket to refill, then try again." }, 
+        { error: "Claude is rate limiting requests right now. Please wait a minute, then try again." },
         { status: 429 }
       );
     }

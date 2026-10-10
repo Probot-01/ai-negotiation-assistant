@@ -9,20 +9,8 @@
  * for a prototype, but it becomes expensive and slow at high query volumes.
  */
 
-// [ANTHROPIC - RESTORE LATER]
-// import Anthropic from "@anthropic-ai/sdk";
-// let _client: Anthropic | null = null;
-// function getAnthropicClient(): Anthropic {
-//   if (!_client) {
-//     _client = new Anthropic({
-//       apiKey: process.env.ANTHROPIC_API_KEY,
-//     });
-//   }
-//   return _client;
-// }
-
-// [GROQ - TEMPORARY]
-import groq, { groqWithRetry } from '@/lib/groqClient'
+import { FAST_MODEL, generateJson } from "@/lib/llm";
+import type { DocumentChunk } from "@/types/chunk";
 
 /**
  * rerankChunks
@@ -44,9 +32,6 @@ export async function rerankChunks(
     return chunks.slice(0, topN);
   }
 
-  // [ANTHROPIC - RESTORE LATER]
-  // const client = getAnthropicClient();
-
   // Prepare the numbered list of passages
   const passagesText = chunks
     .map((chunk, index) => `Passage ${index}:\n${chunk.text}`)
@@ -55,44 +40,25 @@ export async function rerankChunks(
   const prompt = `
 Given this query: "${query}"
 
-rank these passages by relevance from most to least relevant. Return ONLY a JSON array of the passage numbers in order, most relevant first. Consider not just keyword overlap but whether the passage actually helps answer or inform the query.
+rank these passages by relevance from most to least relevant. Return the passage numbers in order, most relevant first. Consider not just keyword overlap but whether the passage actually helps answer or inform the query.
 
 ${passagesText}
 `.trim();
 
   try {
-    // [ANTHROPIC - RESTORE LATER]
-    // const response = await client.messages.create({
-    //   model: "claude-3-5-sonnet-20241022", 
-    //   max_tokens: 150,
-    //   temperature: 0,
-    //   messages: [{ role: "user", content: prompt }],
-    // });
-    // const rawText = response.content
-    //   .filter((b) => b.type === "text")
-    //   .map((b) => (b as { type: "text"; text: string }).text)
-    //   .join("");
-
-    // [GROQ - TEMPORARY] with retry
-    const response = await groqWithRetry({
-      model: 'llama-3.3-70b-versatile',
-      messages: [{ role: 'user', content: prompt }],
-      max_tokens: 150,
-      temperature: 0,
+    const { ranking: rankingIndices } = await generateJson<{ ranking: number[] }>({
+      label: "Reranker",
+      model: FAST_MODEL,
+      effort: "low",
+      maxTokens: 2000,
+      prompt,
+      schema: {
+        type: "object",
+        properties: { ranking: { type: "array", items: { type: "integer" } } },
+        required: ["ranking"],
+        additionalProperties: false
+      },
     });
-    const rawText = response.choices[0].message.content || "";
-
-    // Extract the JSON array
-    const jsonMatch = rawText.match(/\[[\s\S]*\]/);
-    if (!jsonMatch) {
-      throw new Error("No JSON array found in response");
-    }
-
-    const rankingIndices: number[] = JSON.parse(jsonMatch[0]);
-
-    if (!Array.isArray(rankingIndices)) {
-      throw new Error("Parsed output is not an array");
-    }
 
     // Map the indices back to the chunks
     const reranked: DocumentChunk[] = [];

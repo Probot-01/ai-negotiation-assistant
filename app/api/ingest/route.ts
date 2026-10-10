@@ -2,17 +2,12 @@ import { NextRequest, NextResponse } from "next/server";
 import { ingestDocument } from "@/lib/rag/retrieve";
 import { extractEntities } from "@/lib/rag/entityExtractor";
 import { addEntities } from "@/lib/db/knowledgeGraph";
-import { z } from "zod";
+import { IngestPayloadSchema } from "@/lib/validation/schemas";
+import { withMeeting } from "@/lib/observability/usage";
+import { logger } from "@/lib/observability/logger";
 
 export const runtime = "nodejs";
 export const maxDuration = 120;
-
-const IngestPayloadSchema = z.object({
-  meetingId: z.string().min(1),
-  text: z.string().min(1),
-  sourceType: z.enum(["research", "upload", "transcript"]),
-  sourceMetadata: z.record(z.string(), z.unknown()).optional(),
-});
 
 export async function POST(req: NextRequest) {
   try {
@@ -30,7 +25,7 @@ export async function POST(req: NextRequest) {
     const sourceId = crypto.randomUUID();
 
     // Run RAG chunking and Knowledge Graph extraction in parallel
-    const [chunksCreated, entitiesFound] = await Promise.all([
+    const [chunksCreated, entitiesFound] = await withMeeting(meetingId, () => Promise.all([
       // 1. Core RAG pipeline (chunk + embed + store)
       ingestDocument(meetingId, text, {
         sourceId,
@@ -47,12 +42,12 @@ export async function POST(req: NextRequest) {
           }
           return entities.length;
         } catch (error) {
-          console.warn("[KG Ingestion Error] Failed to extract or add entities. Proceeding without KG enhancement.", error);
+          logger.warn("ingest.entities_failed", { meetingId, error });
           // Return 0 entities found rather than throwing, to allow the primary RAG ingestion to succeed.
           return 0; 
         }
       })()
-    ]);
+    ]));
 
     return NextResponse.json({
       success: true,
@@ -60,9 +55,9 @@ export async function POST(req: NextRequest) {
       entitiesFound,
     });
   } catch (error) {
-    console.error("[/api/ingest] Error:", error);
+    logger.error("ingest.failed", { error });
     return NextResponse.json(
-      { error: "Document ingestion failed", message: String(error) },
+      { error: "Document ingestion failed" },
       { status: 500 }
     );
   }

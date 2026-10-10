@@ -24,6 +24,31 @@ export interface ActionItem {
    * e.g. "Friday EOD", "2024-12-15", "Before next call"
    */
   deadline?: string;
+  /** The deadline as a calendar date (YYYY-MM-DD) when one can be worked out, for reminders. */
+  dueDate?: string;
+}
+
+// ─── Sub-type: Coaching Score ─────────────────────────────────────────────────
+
+export type CoachingDimension =
+  | "plan"          // Followed the brief's recommended strategy
+  | "listening"     // Asked questions, let them talk
+  | "anchoring"     // Set the first, ambitious number on key terms
+  | "trading"       // Got something back for every concession
+  | "walkAway";     // Held the walk-away point
+
+export interface CoachingScore {
+  /** 0-100, the average of the dimension scores. */
+  overall: number;
+  dimensions: {
+    dimension: CoachingDimension;
+    /** 1 (poor) to 5 (excellent). */
+    score: number;
+    /** One sentence citing what was said. */
+    evidence: string;
+  }[];
+  /** Measured from the transcript, not judged by the AI. */
+  talk: { usShare: number; questions: number; openQuestions: number };
 }
 
 // ─── TypeScript Interface ─────────────────────────────────────────────────────
@@ -80,6 +105,9 @@ export interface MeetingRecap {
    * Plain text format — user can copy into their email client.
    */
   followUpEmail: string;
+
+  /** How the meeting went against the plan. Missing on recaps made before this existed. */
+  coachingScore?: CoachingScore;
 }
 
 // ─── Zod Schema (LLM output enforcement) ─────────────────────────────────────
@@ -88,6 +116,7 @@ const ActionItemSchema = z.object({
   task: z.string().min(5, "Action item must describe a specific task"),
   owner: z.string().min(1, "Action item must have an owner"),
   deadline: z.string().optional(),
+  dueDate: z.string().optional(),
 });
 
 const CommitmentSchema = z.object({

@@ -2,7 +2,14 @@ import { NextRequest } from "next/server";
 import { AnalyzeRequestSchema } from "@/types/agents";
 import { ConversationState } from "@/lib/agents/conversationState";
 import { buildCachedSystemPrompt } from "@/lib/agents/cachedContext";
-import { MonitorAgent } from "@/lib/agents/monitorAgent";
+import { MonitorAgent, type RawDealTerm, type RawWalkAway } from "@/lib/agents/monitorAgent";
+import type { DealTerm, WalkAwayStatus } from "@/types/agents";
+import { liveSessions, type LiveSession } from "@/lib/agents/liveSessionStore";
+import { hasSubscribers, publish } from "@/lib/agents/liveStream";
+import { UsageCapError, withMeeting } from "@/lib/observability/usage";
+import type { LiveInsight } from "@/types/insight";
+import { readInsightFeedback } from "@/lib/agents/insightFeedback";
+import { checkTripwire, parseWalkAwayLimit, type WalkAwayLimit } from "@/lib/agents/walkAwayTripwire";
 import type { StrategyBrief } from "@/types/strategy";
 import type { ResearchSummary } from "@/types/research";
 import type { MeetingSetup } from "@/types/meeting";
@@ -10,24 +17,163 @@ import type { MeetingSetup } from "@/types/meeting";
 export const runtime = "nodejs";
 export const maxDuration = 60;
 
-/**
- * Move to Redis for production multi-instance deployments — 
- * the in-memory Map doesn't survive server restarts and doesn't work with multiple server instances.
- */
-interface SessionState {
-  conversationState: ConversationState;
-  cachedSystemPrompt: ReturnType<typeof buildCachedSystemPrompt>;
-  lastCallTimestamp: number;
-}
-const sessionStore = new Map<string, SessionState>();
+/** Minimum gap between two LLM analyses for one meeting. Transcript is never throttled, only the LLM. */
+const MIN_ANALYSIS_INTERVAL_MS = 8000;
+/** Sessions idle for longer than this are evicted from memory. */
+const SESSION_TTL_MS = 3 * 60 * 60 * 1000;
 
-// Mock fetching context since we don't have a DB layer implemented yet.
-async function fetchMeetingContext() {
+/** How many past insight texts are kept to de-duplicate against. */
+const RECENT_INSIGHTS_KEPT = 30;
+const sessionStore = liveSessions;
+
+function json(body: unknown, status = 200) {
+  return new Response(JSON.stringify(body), { status, headers: { "Content-Type": "application/json" } });
+}
+
+const termKey = (term: string) => term.trim().toLowerCase();
+
+/**
+ * Applies the model's sheet on top of the previous one. Terms the model left out are kept
+ * (a missed term should never vanish mid-meeting), and updatedAt only moves when a term changes.
+ */
+function mergeDealSheet(previous: DealTerm[], incoming: RawDealTerm[], now: string): DealTerm[] {
+  const byKey = new Map(previous.map(t => [termKey(t.term), t]));
+  for (const raw of incoming) {
+    if (!raw.term?.trim()) continue;
+    const key = termKey(raw.term);
+    const prev = byKey.get(key);
+    const changed =
+      !prev ||
+      prev.ourPosition !== raw.ourPosition ||
+      prev.theirPosition !== raw.theirPosition ||
+      prev.status !== raw.status;
+    byKey.set(key, { ...raw, updatedAt: changed ? now : prev.updatedAt });
+  }
+  return Array.from(byKey.values());
+}
+
+function mergeWalkAway(previous: WalkAwayStatus | null, incoming: RawWalkAway | undefined, now: string): WalkAwayStatus | null {
+  if (!incoming) return previous;
+  const levelChanged = !previous || previous.level !== incoming.level;
+  return { ...incoming, updatedAt: levelChanged ? now : previous.updatedAt };
+}
+
+const LEVEL_RANK = { unknown: 0, safe: 1, approaching: 2, crossed: 3 } as const;
+
+/**
+ * Runs the instant walk-away check on what they just said. Raises the level right away (no AI
+ * wait); never lowers it, which is left to the AI's fuller check on the next analysis.
+ */
+function applyTripwire(
+  current: WalkAwayStatus | null,
+  limit: WalkAwayLimit,
+  theirText: string,
+  now: string
+): WalkAwayStatus | null {
+  const hit = checkTripwire(limit, theirText);
+  if (!hit) return current;
+  if (current && LEVEL_RANK[current.level] > LEVEL_RANK[hit.level]) return current;
+  const changed = !current || current.level !== hit.level;
   return {
-    setup: { meetingTopic: "Default Topic", myCompany: "Us", counterpartyCompany: "Them" } as unknown as MeetingSetup,
-    research: { summary: "Mock research", keyFindings: [] } as unknown as ResearchSummary,
-    strategy: { openingPosition: "Mock strategy", redLines: [] } as unknown as StrategyBrief
+    level: hit.level,
+    term: current?.term || "Price",
+    theirOffer: hit.said,
+    ourLimit: limit.label,
+    explanation:
+      hit.level === "crossed"
+        ? `They said ${hit.said}, which is past your ${limit.label} limit.`
+        : `They said ${hit.said}, within 10% of your ${limit.label} limit.`,
+    updatedAt: changed ? now : current!.updatedAt,
   };
+}
+
+function evictIdleSessions(now: number) {
+  sessionStore.forEach((s, id) => {
+    if (now - s.lastSeenAt > SESSION_TTL_MS) {
+      if (s.analysisTimer) clearTimeout(s.analysisTimer);
+      sessionStore.delete(id);
+    }
+  });
+}
+
+/** The live state every response carries, analyzed or not. */
+function snapshot(state: LiveSession) {
+  return {
+    commitments: state.conversationState.commitments,
+    dealSheet: state.dealSheet,
+    walkAway: state.walkAway,
+    concessions: state.concessions,
+  };
+}
+
+/** Insights made while no stream was open, handed to the next request instead. */
+function takeUndelivered(state: LiveSession): LiveInsight[] {
+  const insights = state.undeliveredInsights;
+  state.undeliveredInsights = [];
+  return insights;
+}
+
+/** One LLM analysis of everything pending. Re-queues the batch if it fails. */
+async function runAnalysis(meetingId: string, state: LiveSession) {
+  const batchSize = state.pendingSegments;
+  state.pendingSegments = 0;
+  state.analysisInFlight = true;
+  state.lastAnalysisAt = Date.now();
+
+  try {
+    const result = await withMeeting(meetingId, async () => {
+      await state.conversationState.compress();
+      return new MonitorAgent().analyze(state.conversationState, meetingId, state.cachedSystemPrompt, {
+        walkAwayCondition: state.walkAwayCondition,
+        dealSheet: state.dealSheet,
+        walkAway: state.walkAway,
+        concessions: state.concessions,
+        recentInsights: state.recentInsights,
+        feedback: state.feedback,
+      });
+    });
+    const analyzedAt = new Date().toISOString();
+    state.dealSheet = mergeDealSheet(state.dealSheet, result.dealSheet, analyzedAt);
+    state.walkAway = mergeWalkAway(state.walkAway, result.walkAway, analyzedAt);
+    state.concessions = [...state.concessions, ...result.newConcessions];
+    state.recentInsights = [...state.recentInsights, ...result.insights.map(i => i.text)].slice(-RECENT_INSIGHTS_KEPT);
+    return result.insights;
+  } catch (error) {
+    // Leave the batch pending so the next analysis retries it.
+    state.pendingSegments += batchSize;
+    throw error;
+  } finally {
+    state.analysisInFlight = false;
+  }
+}
+
+/**
+ * Streaming mode: the server runs the analysis as soon as the rate limit allows and pushes the
+ * result to the open streams, instead of making the browser's request wait for Claude.
+ */
+function scheduleAnalysis(meetingId: string, state: LiveSession) {
+  if (state.analysisTimer || state.pendingSegments === 0) return;
+  const wait = state.analysisInFlight
+    ? MIN_ANALYSIS_INTERVAL_MS
+    : Math.max(0, MIN_ANALYSIS_INTERVAL_MS - (Date.now() - state.lastAnalysisAt));
+
+  state.analysisTimer = setTimeout(async () => {
+    state.analysisTimer = null;
+    if (sessionStore.get(meetingId) !== state) return; // deleted or restarted meanwhile
+    if (state.analysisInFlight) return scheduleAnalysis(meetingId, state);
+    try {
+      const insights = await runAnalysis(meetingId, state);
+      const payload = { analyzed: true, insights, ...snapshot(state) };
+      if (publish(meetingId, { type: "analysis", payload }) === 0) state.undeliveredInsights.push(...insights);
+      // Speech that arrived while Claude was working gets its own analysis.
+      scheduleAnalysis(meetingId, state);
+    } catch (error) {
+      // No automatic retry loop: the next request from the browser schedules it again.
+      console.error("[/api/analyze] Streamed analysis failed:", error);
+      const message = error instanceof UsageCapError ? error.message : "Live analysis failed; retrying with the next speech.";
+      publish(meetingId, { type: "analysis-error", payload: { message, capReached: error instanceof UsageCapError } });
+    }
+  }, wait);
 }
 
 export async function POST(req: NextRequest) {
@@ -36,68 +182,104 @@ export async function POST(req: NextRequest) {
     const parsed = AnalyzeRequestSchema.safeParse(body);
 
     if (!parsed.success) {
-      return new Response(
-        JSON.stringify({ error: "Invalid request", details: parsed.error.flatten() }),
-        { status: 400, headers: { "Content-Type": "application/json" } }
-      );
+      return json({ error: "Invalid request", details: parsed.error.flatten() }, 400);
     }
 
-    const { meetingId, newTranscriptSegment, isFirstCall } = parsed.data;
+    const { meetingId, segments, isFirstCall, context } = parsed.data;
     const now = Date.now();
-
-    // This prevents runaway costs from a buggy frontend retry loop — 
-    // at Claude's pricing, uncapped calls during a 90-minute meeting would be expensive.
-    if (sessionStore.has(meetingId) && !isFirstCall) {
-      const state = sessionStore.get(meetingId)!;
-      if (now - state.lastCallTimestamp < 20000) {
-        return new Response(
-          JSON.stringify({ error: "Rate limit exceeded. Live monitor calls must be at least 20 seconds apart." }),
-          { status: 429, headers: { "Content-Type": "application/json" } }
-        );
-      }
-    }
+    evictIdleSessions(now);
 
     if (isFirstCall || !sessionStore.has(meetingId)) {
-      const { setup, research, strategy } = await fetchMeetingContext();
+      if (!context) {
+        return json({ error: "No live session for this meeting. Resend with the meeting plan.", needsContext: true }, 409);
+      }
+      // Built once per session so the system prompt stays byte-identical across calls (prompt caching).
+      const cachedSystemPrompt = buildCachedSystemPrompt(
+        (context.strategy ?? {}) as StrategyBrief,
+        (context.research ?? {}) as ResearchSummary,
+        context.setup as unknown as MeetingSetup
+      );
+      const resume = isFirstCall ? undefined : context.resume;
+      const walkAwayCondition = typeof context.setup.walkAwayCondition === "string" ? context.setup.walkAwayCondition : "";
       const conversationState = new ConversationState();
-      const cachedSystemPrompt = buildCachedSystemPrompt(strategy, research, setup);
-      
+      for (const turn of resume?.turns ?? []) conversationState.addTranscriptSegment(turn.speaker, turn.text);
+      conversationState.commitments = resume?.commitments ?? [];
+      const previous = sessionStore.get(meetingId);
+      if (previous?.analysisTimer) clearTimeout(previous.analysisTimer);
       sessionStore.set(meetingId, {
         conversationState,
         cachedSystemPrompt,
-        lastCallTimestamp: 0
+        lastAnalysisAt: 0,
+        lastSeenAt: now,
+        analysisInFlight: false,
+        pendingSegments: 0,
+        walkAwayCondition,
+        walkAwayLimit: parseWalkAwayLimit(walkAwayCondition),
+        dealSheet: resume?.dealSheet ?? [],
+        walkAway: resume?.walkAway ?? null,
+        concessions: resume?.concessions ?? [],
+        recentInsights: resume?.insightTexts ?? [],
+        // Survives a server restart: votes are on disk.
+        feedback: readInsightFeedback(meetingId).map(f => ({ text: f.text, vote: f.vote })),
+        analysisTimer: null,
+        undeliveredInsights: [],
       });
     }
 
     const state = sessionStore.get(meetingId)!;
-    state.lastCallTimestamp = now;
+    state.lastSeenAt = now;
 
-    // 2. Add the new segment
-    state.conversationState.addTranscriptSegment(newTranscriptSegment.speaker, newTranscriptSegment.text);
+    // Every segment is stored, whether or not an analysis runs on this call.
+    for (const seg of segments) {
+      state.conversationState.addTranscriptSegment(seg.speaker, seg.text);
+    }
+    state.pendingSegments += segments.length;
 
-    // 3. Compress if needed
-    await state.conversationState.compress();
+    if (state.walkAwayLimit) {
+      const stamp = new Date(now).toISOString();
+      for (const seg of segments) {
+        if (seg.speaker === "them") state.walkAway = applyTripwire(state.walkAway, state.walkAwayLimit, seg.text, stamp);
+      }
+    }
 
-    // 5. Call MonitorAgent
-    const monitor = new MonitorAgent();
-    // Since we used tool_choice in MonitorAgent, it resolves fully before returning.
-    // In a fully streaming setup, we'd use experimental_streamObject from the ai SDK instead.
-    const insights = await monitor.analyze(state.conversationState, meetingId, state.cachedSystemPrompt);
+    // A browser has the live stream open: answer now, and push the analysis when it's ready.
+    if (hasSubscribers(meetingId)) {
+      scheduleAnalysis(meetingId, state);
+      return json({
+        analyzed: false,
+        streaming: true,
+        insights: takeUndelivered(state),
+        ...snapshot(state),
+        pending: false,
+      });
+    }
 
-    // 7. Return insights & commitments
-    return new Response(
-      JSON.stringify({ 
-        insights, 
-        commitments: state.conversationState.commitments 
-      }),
-      { status: 200, headers: { "Content-Type": "application/json" } }
-    );
+    // Fallback without a stream: rate-limit the LLM, not the transcript. If an analysis is running
+    // or ran recently, the new segments wait in the conversation and are covered by the next one.
+    const sinceLast = now - state.lastAnalysisAt;
+    if (state.pendingSegments === 0 || state.analysisInFlight || sinceLast < MIN_ANALYSIS_INTERVAL_MS) {
+      return json({
+        analyzed: false,
+        insights: takeUndelivered(state),
+        ...snapshot(state),
+        pending: state.pendingSegments > 0,
+        retryAfterMs: state.analysisInFlight ? MIN_ANALYSIS_INTERVAL_MS : Math.max(0, MIN_ANALYSIS_INTERVAL_MS - sinceLast),
+      });
+    }
+
+    const insights = await runAnalysis(meetingId, state);
+    return json({
+      analyzed: true,
+      insights: [...takeUndelivered(state), ...insights],
+      ...snapshot(state),
+      pending: state.pendingSegments > 0,
+    });
 
   } catch (error) {
     console.error("[/api/analyze] Error:", error);
-    return new Response(
-      JSON.stringify({ error: "Live monitor agent failed", message: String(error) }),
-      { status: 500, headers: { "Content-Type": "application/json" } }
-    );
+    if (error instanceof UsageCapError) {
+      return json({ error: error.message, capReached: true }, 402);
+    }
+    return json({ error: "Live monitor agent failed", message: String(error) }, 500);
   }
 }

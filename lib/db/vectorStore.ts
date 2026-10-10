@@ -17,6 +17,7 @@
 
 import { ChromaClient, Collection } from "chromadb";
 import type { DocumentChunk, DocumentChunkMetadata } from "@/types/chunk";
+import { touchMeetingActivity } from "@/lib/privacy/activity";
 
 let _client: ChromaClient | null = null;
 
@@ -35,7 +36,9 @@ function getClient(): ChromaClient {
 export async function getOrCreateCollection(meetingId: string): Promise<Collection> {
   const client = getClient();
   const name = `meeting_${meetingId}`;
-  return await client.getOrCreateCollection({ name });
+  // Cosine distance suits sentence embeddings (MiniLM vectors are normalised).
+  // The space is fixed at creation, so collections made before this change keep L2.
+  return await client.getOrCreateCollection({ name, configuration: { hnsw: { space: "cosine" } } });
 }
 
 /**
@@ -43,6 +46,7 @@ export async function getOrCreateCollection(meetingId: string): Promise<Collecti
  */
 export async function upsertChunks(meetingId: string, chunks: DocumentChunk[]): Promise<void> {
   if (chunks.length === 0) return;
+  touchMeetingActivity(meetingId);
   
   const collection = await getOrCreateCollection(meetingId);
   
@@ -72,6 +76,15 @@ export interface ScoredDocumentChunk extends DocumentChunk {
 }
 
 /**
+ * Similarity score in 0..1, higher is closer. Cosine distance is 1 - cosine
+ * similarity; older L2 collections fall back to 1 / (1 + d).
+ */
+export function distanceToScore(distance: number, isCosine: boolean): number {
+  if (isCosine) return Math.min(1, Math.max(0, 1 - distance));
+  return 1 / (1 + distance);
+}
+
+/**
  * Performs similarity search, returning the topK most similar chunks.
  */
 export async function queryChunks(
@@ -91,6 +104,7 @@ export async function queryChunks(
   const documents = results.documents[0] ?? [];
   const distances = results.distances?.[0] ?? [];
   const metadatas = results.metadatas[0] ?? [];
+  const isCosine = collection.configuration?.hnsw?.space === "cosine";
 
   return ids.map((id, i) => {
     const meta = metadatas[i] ?? {};
@@ -107,8 +121,7 @@ export async function queryChunks(
       id,
       text: documents[i] ?? "",
       metadata: parsedMetadata,
-      // Convert L2 distance to cosine-like similarity score (0-1)
-      score: 1 / (1 + (distances[i] ?? 0)),
+      score: distanceToScore(distances[i] ?? 0, isCosine),
     };
   });
 }
@@ -116,13 +129,50 @@ export async function queryChunks(
 /**
  * Cleanup function for when a meeting is deleted.
  */
-export async function deleteMeetingCollection(meetingId: string): Promise<void> {
+/**
+ * Drops the meeting's collection. Resolves "deleted", or "not_found" when there was nothing to drop.
+ * Any other failure (Chroma unreachable, server error) throws, so callers never report a delete
+ * that didn't happen.
+ */
+export async function deleteMeetingCollection(meetingId: string): Promise<"deleted" | "not_found"> {
   const client = getClient();
   const name = `meeting_${meetingId}`;
   try {
     await client.deleteCollection({ name });
+    return "deleted";
   } catch (error) {
-    // If it doesn't exist, ignore the error
-    console.warn(`Failed to delete collection ${name}:`, error);
+    if (isNotFound(error)) return "not_found";
+    throw error;
   }
+}
+
+/** True when the meeting's collection still exists. Throws if Chroma can't be reached. */
+export async function meetingCollectionExists(meetingId: string): Promise<boolean> {
+  try {
+    await getClient().getCollection({ name: `meeting_${meetingId}` });
+    return true;
+  } catch (error) {
+    if (isNotFound(error)) return false;
+    throw error;
+  }
+}
+
+/** Meeting ids of every per-meeting collection in Chroma. */
+export async function listMeetingCollectionIds(): Promise<string[]> {
+  const client = getClient();
+  const ids: string[] = [];
+  const pageSize = 100;
+  for (let offset = 0; ; offset += pageSize) {
+    const page = await client.listCollections({ limit: pageSize, offset });
+    for (const collection of page) {
+      if (collection.name.startsWith("meeting_")) ids.push(collection.name.slice("meeting_".length));
+    }
+    if (page.length < pageSize) return ids;
+  }
+}
+
+function isNotFound(error: unknown): boolean {
+  if (!(error instanceof Error)) return false;
+  // Older Chroma servers answer a missing collection with a 400/500 whose message says so.
+  return error.name === "ChromaNotFoundError" || /does not exist|not found/i.test(error.message);
 }

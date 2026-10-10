@@ -1,21 +1,14 @@
-// [ANTHROPIC - RESTORE LATER]
-// import Anthropic from "@anthropic-ai/sdk";
-// let _client: Anthropic | null = null;
-// function getAnthropicClient(): Anthropic {
-//   if (!_client) {
-//     _client = new Anthropic({ apiKey: process.env.ANTHROPIC_API_KEY });
-//   }
-//   return _client;
-// }
-
-// [GROQ - TEMPORARY]
-import groq, { groqWithRetry } from '@/lib/groqClient'
-
+import { FAST_MODEL, generateJson, type SystemPrompt } from "@/lib/llm";
 import type { ConversationState } from "./conversationState";
 import { analyzeSentiment } from "@/lib/agents/sentimentAnalyzer";
 import { queryGraph } from "@/lib/db/knowledgeGraph";
 import { retrieveContext } from "@/lib/rag/retrieve";
 import type { LiveInsight } from "@/types/insight";
+import type { Concession, DealTerm, WalkAwayStatus } from "@/types/agents";
+import { findQuoteSpeaker, isNearDuplicate, normalizeText } from "./liveChecks";
+
+const INSIGHT_TYPES = ["opportunity", "warning", "question", "flag", "commitment"];
+const INSIGHT_TIERS = ["interrupt", "pause", "query"];
 
 /**
  * HARD RULE: This agent must NEVER be tempted to pad its output to seem more useful. 
@@ -23,68 +16,112 @@ import type { LiveInsight } from "@/types/insight";
  * learn to ignore the panel because it's noisy.
  */
 
-// [ANTHROPIC - RESTORE LATER]
-// const GENERATE_INSIGHTS_TOOL: Anthropic.Tool = {
-//   name: "generate_insights",
-//   description: "Returns insights generated from the live meeting context.",
-//   input_schema: {
-//     type: "object",
-//     properties: {
-//       insights: {
-//         type: "array",
-//         items: {
-//           type: "object",
-//           properties: {
-//             id: { type: "string", description: "UUID for the insight" },
-//             type: { type: "string", enum: ["opportunity", "warning", "question", "flag", "commitment"] },
-//             text: { type: "string" },
-//             tier: { type: "string", enum: ["interrupt", "pause", "query"] },
-//             relatedEntityIds: { type: "array", items: { type: "string" } },
-//             timestamp: { type: "string", description: "ISO string" },
-//             sourceQuote: { type: "string" }
-//           },
-//           required: ["id", "type", "text", "tier", "relatedEntityIds", "timestamp"]
-//         },
-//         description: "Max 3 insights. Can be empty if nothing notable happened.",
-//       }
-//     },
-//     required: ["insights"]
-//   }
-// };
-
-// [GROQ - TEMPORARY]
-const GROQ_INSIGHTS_SCHEMA = {
+const INSIGHTS_SCHEMA = {
   type: "object",
   properties: {
     insights: {
       type: "array",
+      description: "Max 3 insights. Can be empty if nothing notable happened.",
       items: {
         type: "object",
         properties: {
-          id: { type: "string" },
           type: { type: "string", enum: ["opportunity", "warning", "question", "flag", "commitment"] },
           text: { type: "string" },
           tier: { type: "string", enum: ["interrupt", "pause", "query"] },
           relatedEntityIds: { type: "array", items: { type: "string" } },
-          timestamp: { type: "string" },
-          sourceQuote: { type: "string" }
+          speaker: { type: "string", enum: ["us", "them", "none"], description: "Who said the words this insight is about." },
+          sourceQuote: { type: "string", description: "The exact words from the transcript this insight is about, copied verbatim. Empty string if none." }
         },
-        required: ["id", "type", "text", "tier", "relatedEntityIds", "timestamp"]
+        required: ["type", "text", "tier", "relatedEntityIds", "speaker", "sourceQuote"],
+        additionalProperties: false
       }
+    },
+    dealSheet: {
+      type: "array",
+      description: "The complete, updated deal sheet: every term negotiated so far, including unchanged ones from the previous sheet.",
+      items: {
+        type: "object",
+        properties: {
+          term: { type: "string", description: "Short name, e.g. Price, Delivery timeline, Seats included." },
+          category: { type: "string", enum: ["price", "timeline", "scope", "payment", "legal", "other"] },
+          ourPosition: { type: "string", description: "Our latest stated position, with numbers. Empty string if not stated." },
+          theirPosition: { type: "string", description: "Their latest stated position, with numbers. Empty string if not stated." },
+          status: { type: "string", enum: ["open", "converging", "agreed", "stalled"] }
+        },
+        required: ["term", "category", "ourPosition", "theirPosition", "status"],
+        additionalProperties: false
+      }
+    },
+    concessions: {
+      type: "array",
+      description: "Only NEW concessions made in the live conversation that are not in the already-logged list. Usually empty.",
+      items: {
+        type: "object",
+        properties: {
+          side: { type: "string", enum: ["us", "them"], description: "The side that gave ground." },
+          term: { type: "string", description: "Deal sheet term it applies to." },
+          from: { type: "string", description: "Their previous position on the term. Empty if unknown." },
+          to: { type: "string", description: "Their new position." },
+          inReturn: { type: "string", description: "What the conceding side got in exchange. Empty string if nothing." },
+          quote: { type: "string", description: "Exact words from the transcript where the concession was made." }
+        },
+        required: ["side", "term", "from", "to", "inReturn", "quote"],
+        additionalProperties: false
+      }
+    },
+    walkAway: {
+      type: "object",
+      description: "How their current offer compares to our walk-away point.",
+      properties: {
+        level: { type: "string", enum: ["unknown", "safe", "approaching", "crossed"] },
+        term: { type: "string" },
+        theirOffer: { type: "string" },
+        ourLimit: { type: "string" },
+        explanation: { type: "string" }
+      },
+      required: ["level", "term", "theirOffer", "ourLimit", "explanation"],
+      additionalProperties: false
     }
   },
-  required: ["insights"]
+  required: ["insights", "dealSheet", "concessions", "walkAway"],
+  additionalProperties: false
 };
+
+export type RawDealTerm = Omit<DealTerm, "updatedAt">;
+export type RawWalkAway = Omit<WalkAwayStatus, "updatedAt">;
+type RawConcession = Omit<Concession, "id" | "timestamp"> & { quote: string };
+type RawInsight = Omit<LiveInsight, "id" | "timestamp"> & { speaker: "us" | "them" | "none"; sourceQuote: string };
+
+export interface MonitorContext {
+  /** The user's walk-away condition from setup, verbatim. */
+  walkAwayCondition: string;
+  /** The deal sheet as of the previous analysis. */
+  dealSheet: DealTerm[];
+  /** The walk-away status as of the previous analysis. */
+  walkAway: WalkAwayStatus | null;
+  /** Concessions logged so far. */
+  concessions: Concession[];
+  /** Texts of insights already shown in this meeting, newest last, so they aren't repeated. */
+  recentInsights: string[];
+  /** The user's thumbs up/down on earlier tips. */
+  feedback?: { text: string; vote: "up" | "down" }[];
+}
+
+export interface MonitorResult {
+  insights: LiveInsight[];
+  dealSheet: RawDealTerm[];
+  walkAway: RawWalkAway;
+  /** Concessions new in this analysis (already de-duplicated against ctx.concessions). */
+  newConcessions: Concession[];
+}
 
 export class MonitorAgent {
   async analyze(
     conversationState: ConversationState, 
     meetingId: string, 
-    cachedSystemPrompt: string
-  ): Promise<LiveInsight[]> {
-    // [ANTHROPIC - RESTORE LATER]
-    // const client = getAnthropicClient();
-    
+    cachedSystemPrompt: SystemPrompt,
+    ctx: MonitorContext
+  ): Promise<MonitorResult> {
     // Run 1, 2, 3 in parallel
     const [sentimentSignal, graphData, ragChunks] = await Promise.all([
       Promise.resolve(analyzeSentiment(conversationState.recentTurns)),
@@ -107,7 +144,32 @@ export class MonitorAgent {
       .map(g => `${g.entity.name}: ${JSON.stringify(g.entity.attributes)} (Related: ${g.related.map(r => r.name).join(', ')})`)
       .join('\n');
 
-    const userMessage = `LIVE CONVERSATION (most recent):
+    const previousSheet = ctx.dealSheet.length
+      ? ctx.dealSheet
+          .map(t => `- ${t.term} [${t.category}, ${t.status}] us: ${t.ourPosition || "(not stated)"} | them: ${t.theirPosition || "(not stated)"}`)
+          .join('\n')
+      : "Empty so far.";
+    const previousWalkAway = ctx.walkAway
+      ? `${ctx.walkAway.level}: ${ctx.walkAway.explanation}`
+      : "unknown";
+
+    const loggedConcessions = ctx.concessions.length
+      ? ctx.concessions.map(c => `- ${c.side.toUpperCase()} on ${c.term}: ${c.from || "?"} -> ${c.to}${c.inReturn ? ` (got: ${c.inReturn})` : " (nothing in return)"}`).join('\n')
+      : "None yet.";
+    const alreadyShown = ctx.recentInsights.length
+      ? ctx.recentInsights.slice(-12).map(t => `- ${t}`).join('\n')
+      : "Nothing yet.";
+
+    const helpful = (ctx.feedback ?? []).filter(f => f.vote === "up").slice(-5);
+    const unhelpful = (ctx.feedback ?? []).filter(f => f.vote === "down").slice(-5);
+    const feedbackBlock = helpful.length || unhelpful.length
+      ? `\nUSER FEEDBACK ON EARLIER TIPS (adjust to it):\n${helpful.map(f => `- Helpful: ${f.text}`).join('\n')}${helpful.length && unhelpful.length ? '\n' : ''}${unhelpful.map(f => `- Not helpful, avoid this kind of tip: ${f.text}`).join('\n')}\n`
+      : "";
+
+    const userMessage = `EARLIER IN THE CONVERSATION (summary):
+${conversationState.compressedSummary || "Nothing earlier."}
+
+LIVE CONVERSATION (most recent):
 ${recentTurnsFormatted || "None yet."}
 
 RELEVANT BACKGROUND (from research):
@@ -127,65 +189,109 @@ Analyze this moment in the negotiation. Return AT MOST 3 insights. Return an EMP
 3. A specific, askable question that would advance our position right now (tier: pause)
 4. A pattern worth noting if sentiment signals are notable (tier: pause)
 
-Every insight must be traceable to something specific just said or a specific retrieved fact. Never give generic advice.`;
+Every insight must be traceable to something specific just said or a specific retrieved fact. Never give generic advice. For each insight, set speaker to who said the words it is about and copy those exact words into sourceQuote. For a commitment, the quote must be the sentence where the commitment was made.
 
-    // [ANTHROPIC - RESTORE LATER]
-    // const response = await client.messages.create({
-    //   model: "claude-3-5-sonnet-20241022",
-    //   max_tokens: 1500,
-    //   temperature: 0,
-    //   system: cachedSystemPrompt,
-    //   messages: [{ role: "user", content: userMessage }],
-    //   tools: [GENERATE_INSIGHTS_TOOL],
-    //   tool_choice: { type: "tool", name: "generate_insights" }
-    // });
-    // const toolUseBlock = response.content.find(b => b.type === "tool_use");
-    // if (!toolUseBlock || toolUseBlock.type !== "tool_use") {
-    //   return [];
-    // }
-    // const input = toolUseBlock.input as Record<string, unknown>;
-    // if (!Array.isArray(input.insights)) {
-    //   return [];
-    // }
+ALREADY SHOWN TO THE USER (do not repeat these or reword them):
+${alreadyShown}
+${feedbackBlock}
+CONCESSIONS. Already logged:
+${loggedConcessions}
+Return only NEW concessions: a side moving its position toward the other side on a term (lowering a price, extending a deadline, adding scope, softening terms). Record what the conceding side got in return, or an empty string if it got nothing. Do not log opening positions as concessions.
 
-    // [GROQ - TEMPORARY] JSON mode with retry
-    const response = await groqWithRetry({
-      model: 'llama-3.3-70b-versatile',
-      messages: [
-        { role: 'system', content: `${cachedSystemPrompt}\n\nCRITICAL: Respond with ONLY valid JSON. No markdown, no backticks, no explanation. Raw JSON only matching this structure: ${JSON.stringify(GROQ_INSIGHTS_SCHEMA)}` },
-        { role: 'user', content: userMessage }
-      ],
-      max_tokens: 1500,
-      temperature: 0,
-      response_format: { type: 'json_object' }
+DEAL SHEET. Previous deal sheet:
+${previousSheet}
+Return the full updated deal sheet. Keep every previous term (update it only if the conversation changed it), and add any new term either side put a concrete position on (price, timeline, scope, payment terms, legal terms, etc.). Positions are the latest thing each side said, quoted with their numbers, not your interpretation. A term is "agreed" only when both sides explicitly accepted the same position. Do not invent terms that weren't discussed.
+
+WALK-AWAY CHECK. Our walk-away point: ${ctx.walkAwayCondition || "(not provided)"}
+Previous level: ${previousWalkAway}
+Compare THEIR latest offer on the term our walk-away point covers to that point:
+- "crossed": their offer is at or worse than our walk-away point.
+- "approaching": their offer is within roughly 10% of it, or they are moving toward it.
+- "safe": their offer is clearly better than our walk-away point.
+- "unknown": they haven't made an offer on that term yet, or we have no walk-away point.
+Keep the previous level unless the conversation gives a reason to change it. Fill theirOffer with what they said (empty if none) and ourLimit with our walk-away point in a few words.`;
+
+    const result = await generateJson<{
+      insights: RawInsight[];
+      dealSheet: RawDealTerm[];
+      concessions: RawConcession[];
+      walkAway: RawWalkAway;
+    }>({
+      label: "MonitorAgent",
+      model: FAST_MODEL,
+      effort: "low",
+      maxTokens: 6000,
+      system: cachedSystemPrompt,
+      prompt: userMessage,
+      schema: INSIGHTS_SCHEMA,
     });
 
-    const raw = response.choices[0].message.content || "{}";
-    let input: Record<string, unknown> = {};
-    try {
-      input = JSON.parse(raw);
-    } catch(e) {
-      console.error('[GROQ] JSON parse failed', raw);
+    const now = new Date().toISOString();
+    const turns = conversationState.recentTurns;
+
+    // Drop malformed insights and anything that repeats what the user has already seen.
+    const accepted: RawInsight[] = [];
+    for (const raw of result.insights ?? []) {
+      if (!raw || typeof raw.text !== "string" || raw.text.trim().length < 10) continue;
+      if (!INSIGHT_TYPES.includes(raw.type) || !INSIGHT_TIERS.includes(raw.tier)) continue;
+      const seen = [...ctx.recentInsights, ...accepted.map(a => a.text)];
+      if (seen.some(t => isNearDuplicate(t, raw.text))) continue;
+      accepted.push(raw);
+      if (accepted.length === 3) break;
     }
 
-    if (!Array.isArray(input.insights)) {
-      return [];
-    }
+    const insights: LiveInsight[] = [];
+    for (const raw of accepted) {
+      const match = findQuoteSpeaker(turns, raw.sourceQuote);
+      const insight: LiveInsight = {
+        id: crypto.randomUUID(),
+        type: raw.type,
+        text: raw.text.trim(),
+        tier: raw.tier,
+        relatedEntityIds: Array.isArray(raw.relatedEntityIds) ? raw.relatedEntityIds : [],
+        timestamp: now,
+        // Only show a quote we could find in the transcript.
+        ...(match ? { sourceQuote: raw.sourceQuote.trim() } : {}),
+      };
 
-    const insights = input.insights as LiveInsight[];
-
-    for (const insight of insights) {
       if (insight.type === "commitment") {
+        const text = match ? raw.sourceQuote.trim() : insight.text;
+        const duplicate = conversationState.commitments.some(c => isNearDuplicate(c.text, text));
+        if (duplicate) continue;
         conversationState.commitments.push({
-          id: insight.id || crypto.randomUUID(),
-          speaker: "them", // Default assumption for extraction; could be enhanced with prompt parsing
-          text: insight.sourceQuote || insight.text,
-          timestamp: insight.timestamp,
-          confirmed: false
+          id: insight.id,
+          // The transcript decides who said it; the model's label is the fallback.
+          speaker: match?.speaker ?? (raw.speaker === "us" ? "us" : "them"),
+          text,
+          timestamp: now,
+          confirmed: false,
+          quoteVerified: Boolean(match),
         });
       }
+      insights.push(insight);
     }
 
-    return insights;
+    const newConcessions: Concession[] = [];
+    for (const raw of result.concessions ?? []) {
+      if (!raw?.term?.trim() || !raw.to?.trim() || (raw.side !== "us" && raw.side !== "them")) continue;
+      const key = `${raw.side}|${normalizeText(raw.term)}|${normalizeText(raw.to)}`;
+      const known = [...ctx.concessions, ...newConcessions].some(
+        c => `${c.side}|${normalizeText(c.term)}|${normalizeText(c.to)}` === key
+      );
+      if (known) continue;
+      const match = findQuoteSpeaker(turns, raw.quote);
+      newConcessions.push({
+        id: crypto.randomUUID(),
+        side: match?.speaker ?? raw.side,
+        term: raw.term.trim(),
+        from: raw.from?.trim() ?? "",
+        to: raw.to.trim(),
+        inReturn: raw.inReturn?.trim() ?? "",
+        ...(match ? { quote: raw.quote.trim() } : {}),
+        timestamp: now,
+      });
+    }
+
+    return { insights, dealSheet: result.dealSheet ?? [], walkAway: result.walkAway, newConcessions };
   }
 }

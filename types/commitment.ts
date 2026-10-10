@@ -32,4 +32,9 @@ export interface Commitment {
    * Starts as false — set to true when user clicks "Confirm" in the UI.
    */
   confirmed: boolean;
+  /**
+   * True when the commitment's quote was found in the transcript (and the speaker taken
+   * from it). False means the coach's wording could not be matched; check it before relying on it.
+   */
+  quoteVerified?: boolean;
 }

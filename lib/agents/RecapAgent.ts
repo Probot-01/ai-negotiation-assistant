@@ -1,72 +1,94 @@
-// [ANTHROPIC - RESTORE LATER]
-// import { generateObject } from "ai";
-// import { createAnthropic } from "@ai-sdk/anthropic";
-
-// [GROQ - TEMPORARY]
-import groq, { groqWithRetry } from '@/lib/groqClient'
-import { MeetingRecapSchema, type MeetingRecap } from "@/types/recap";
+import { SMART_MODEL, generateJson } from "@/lib/llm";
+import { MeetingRecapSchema, type CoachingDimension, type CoachingScore, type MeetingRecap } from "@/types/recap";
+import { computeTalkStats, type SpokenLine } from "@/lib/agents/talkStats";
 import type { MeetingSetup } from "@/types/meeting";
 import type { StrategyBrief } from "@/types/strategy";
 import type { Commitment } from "@/types/commitment";
+
+const COMMITMENT_SCHEMA = {
+  type: "object",
+  properties: {
+    id: { type: "string" },
+    speaker: { type: "string", enum: ["us", "them"] },
+    text: { type: "string" },
+    timestamp: { type: "string" },
+    confirmed: { type: "boolean" }
+  },
+  required: ["id", "speaker", "text", "timestamp", "confirmed"],
+  additionalProperties: false
+};
+
+const RECAP_SCHEMA = {
+  type: "object",
+  properties: {
+    outcome: { type: "string" },
+    commitmentsUs: { type: "array", items: COMMITMENT_SCHEMA },
+    commitmentsThem: { type: "array", items: COMMITMENT_SCHEMA },
+    actionItems: {
+      type: "array",
+      items: {
+        type: "object",
+        properties: {
+          task: { type: "string" },
+          owner: { type: "string" },
+          deadline: { type: "string" },
+          dueDate: { type: "string", description: "The deadline as YYYY-MM-DD, worked out from the meeting date. Empty string if there is no clear date." }
+        },
+        required: ["task", "owner", "dueDate"],
+        additionalProperties: false
+      }
+    },
+    keyMoments: { type: "array", items: { type: "string" } },
+    whatWorked: { type: "string" },
+    whatToImprove: { type: "string" },
+    nextSteps: { type: "array", items: { type: "string" } },
+    followUpEmail: { type: "string" },
+    coaching: {
+      type: "array",
+      description: "One entry per dimension, each scored 1 (poor) to 5 (excellent).",
+      items: {
+        type: "object",
+        properties: {
+          dimension: { type: "string", enum: ["plan", "listening", "anchoring", "trading", "walkAway"] },
+          score: { type: "integer", description: "1 to 5" },
+          evidence: { type: "string", description: "One sentence citing what was actually said." }
+        },
+        required: ["dimension", "score", "evidence"],
+        additionalProperties: false
+      }
+    }
+  },
+  required: ["outcome", "commitmentsUs", "commitmentsThem", "actionItems", "keyMoments", "whatWorked", "whatToImprove", "nextSteps", "followUpEmail", "coaching"],
+  additionalProperties: false
+};
+
+const SYSTEM_PROMPT = `You are an expert at extracting structured intelligence from negotiation transcripts. Be precise and specific — only reference things actually said. Compare the actual outcome against the original strategy brief to assess what worked and what didn't.
+
+whatWorked and whatToImprove must explicitly reference the ORIGINAL strategy ("the brief recommended holding firm on X, and that approach worked because..."). This comparison against the pre-meeting plan is what makes the recap genuinely useful rather than a generic summary.
+
+coaching scores our side's negotiating, each dimension 1-5 with one sentence of evidence from the transcript:
+- plan: did we follow the brief's recommended strategy and use our leverage points?
+- listening: did we ask good questions and let them talk? (Measured talk share and question counts are given.)
+- anchoring: did we put the first, ambitious number on the key terms, or let them anchor?
+- trading: did every concession we made get something back?
+- walkAway: did we hold our walk-away point? Score 5 if it was never tested.
+Be honest; a 3 is an ordinary performance.
+
+Field guidance: outcome is a one-paragraph summary of where the deal stands; keyMoments has 3-7 pivotal moments; nextSteps has 1-8 strategic recommendations; actionItems has at most 20 concrete tasks with owners; followUpEmail is a complete, ready-to-send plain-text email.`;
 
 export class RecapAgent {
   async run(
     setup: MeetingSetup,
     fullTranscript: string,
     strategy: StrategyBrief,
-    commitments: Commitment[]
+    commitments: Commitment[],
+    meetingDate: string = new Date().toISOString().slice(0, 10)
   ): Promise<MeetingRecap> {
-    // [ANTHROPIC - RESTORE LATER]
-    // const anthropic = createAnthropic({
-    //   apiKey: process.env.ANTHROPIC_API_KEY,
-    // });
-    // const { object } = await generateObject({
-    //   model: anthropic("claude-3-5-sonnet-20241022"),
-    //   schema: MeetingRecapSchema,
-    //   temperature: 0,
-    //   system: `...`,
-    //   prompt: `...`,
-    // });
-    // return object as MeetingRecap;
-
-    // [GROQ - TEMPORARY]
-    const GROQ_RECAP_SCHEMA = {
-      type: "object",
-      properties: {
-        outcome: { type: "string" },
-        commitmentsUs: { type: "array", items: { type: "object" } },
-        commitmentsThem: { type: "array", items: { type: "object" } },
-        actionItems: { type: "array", items: { type: "object", properties: { task: { type: "string" }, owner: { type: "string" }, deadline: { type: "string" } } } },
-        keyMoments: { type: "array", items: { type: "string" } },
-        whatWorked: { type: "string" },
-        whatToImprove: { type: "string" },
-        nextSteps: { type: "array", items: { type: "string" } },
-        followUpEmail: { type: "string" }
-      },
-      required: ["outcome", "commitmentsUs", "commitmentsThem", "actionItems", "keyMoments", "whatWorked", "whatToImprove", "nextSteps", "followUpEmail"]
-    };
-
-    const systemPrompt = `You are an expert at extracting structured intelligence from negotiation transcripts. Be precise and specific — only reference things actually said. Compare the actual outcome against the original strategy brief to assess what worked and what didn't.
-
-CRITICAL: whatWorked and whatToImprove must explicitly reference the ORIGINAL strategy ("the brief recommended holding firm on X, and that approach worked because..."). This comparison against the pre-meeting plan is what makes the recap genuinely useful rather than a generic summary.
-
-CRITICAL: Respond with ONLY valid JSON. No markdown, no backticks, no explanation. Raw JSON only matching this structure: ${JSON.stringify(GROQ_RECAP_SCHEMA)}`;
-
-    // [GROQ TPM LIMIT] Free tier = 12k tokens/min. 
-    // Truncate to ensure the prompt fits within the tiny remaining quota after strategy generation.
-    const truncatedStrategy = {
-      outcome: strategy.recommendedStrategy?.slice(0, 500),
-      redFlags: strategy.redFlags?.slice(0, 3)
-    };
-    
-    // Keep only the most recent part of the transcript (e.g. the last ~1000 words)
-    const truncatedTranscript = fullTranscript.length > 5000 
-      ? "...[truncated]..." + fullTranscript.slice(-5000) 
-      : fullTranscript;
-
+    const talk = computeTalkStats(parseTranscriptLines(fullTranscript));
+    // The whole transcript goes in: Claude's context window holds even long meetings.
     const userPrompt = `
-ORIGINAL STRATEGY SUMMARY:
-${JSON.stringify(truncatedStrategy, null, 2)}
+ORIGINAL STRATEGY BRIEF:
+${JSON.stringify(strategy, null, 2)}
 
 PRE-MEETING SETUP:
 ${JSON.stringify(setup, null, 2)}
@@ -74,36 +96,96 @@ ${JSON.stringify(setup, null, 2)}
 EXTRACTED COMMITMENTS:
 ${JSON.stringify(commitments || [], null, 2)}
 
-FULL TRANSCRIPT (Truncated):
-${truncatedTranscript}
+MEETING DATE: ${meetingDate}
+
+MEASURED FROM THE TRANSCRIPT:
+- Our share of talking: ${Math.round(talk.usShare * 100)}%
+- Questions we asked: ${talk.questions} (${talk.openQuestions} open)
+
+FULL TRANSCRIPT:
+${fullTranscript}
 
 Please generate the structured recap now.
 `;
 
-    const response = await groqWithRetry({
-      model: 'llama-3.3-70b-versatile',
-      messages: [
-        { role: 'system', content: systemPrompt },
-        { role: 'user', content: userPrompt }
-      ],
-      temperature: 0,
-      response_format: { type: 'json_object' }
+    const raw = await generateJson<MeetingRecap & { coaching?: RawCoaching[] }>({
+      label: "RecapAgent",
+      model: SMART_MODEL,
+      effort: "medium",
+      system: SYSTEM_PROMPT,
+      prompt: userPrompt,
+      schema: RECAP_SCHEMA,
     });
 
-    const raw = response.choices[0].message.content || "{}";
-    let parsed: any = {};
-    try {
-      parsed = JSON.parse(raw);
-    } catch(e) {
-      console.error('[GROQ] JSON parse failed, raw response:', raw);
-    }
+    const { coaching, ...rest } = raw;
+    const recap = normalizeRecap(rest);
+    recap.coachingScore = buildCoachingScore(coaching ?? [], talk);
 
-    const validated = MeetingRecapSchema.safeParse(parsed);
+    const validated = MeetingRecapSchema.safeParse(recap);
     if (!validated.success) {
-      console.error('[GROQ] Zod validation failed:', validated.error);
-      return parsed as MeetingRecap; // Fallback
+      // Shape is guaranteed by normalizeRecap; this only means a field is thinner than we'd like.
+      console.warn('[RecapAgent] Recap did not meet quality checks, returning it anyway:', validated.error);
     }
-
-    return validated.data;
+    return recap;
   }
+}
+
+interface RawCoaching {
+  dimension: CoachingDimension;
+  score: number;
+  evidence: string;
+}
+
+const DIMENSIONS: CoachingDimension[] = ["plan", "listening", "anchoring", "trading", "walkAway"];
+
+/** "Me: ..." / "Counterparty: ..." lines, as the live page writes the transcript. */
+export function parseTranscriptLines(transcript: string): SpokenLine[] {
+  return transcript
+    .split("\n")
+    .map((line) => {
+      const m = line.match(/^\s*(Me|Counterparty)\s*:\s*(.*)$/i);
+      if (!m || !m[2].trim()) return null;
+      return { speaker: m[1].toLowerCase() === "me" ? "us" : "them", text: m[2].trim() } as SpokenLine;
+    })
+    .filter((l): l is SpokenLine => l !== null);
+}
+
+/** One score per dimension, clamped to 1-5, in a fixed order; overall is their average out of 100. */
+export function buildCoachingScore(
+  coaching: RawCoaching[],
+  talk: { usShare: number; questions: number; openQuestions: number }
+): CoachingScore | undefined {
+  const dimensions = DIMENSIONS.flatMap((dimension) => {
+    const entry = coaching.find((c) => c?.dimension === dimension);
+    if (!entry || !Number.isFinite(entry.score)) return [];
+    return [{ dimension, score: Math.min(5, Math.max(1, Math.round(entry.score))), evidence: String(entry.evidence ?? "").trim() }];
+  });
+  if (dimensions.length === 0) return undefined;
+  const avg = dimensions.reduce((sum, d) => sum + d.score, 0) / dimensions.length;
+  return {
+    overall: Math.round((avg / 5) * 100),
+    dimensions,
+    talk: { usShare: talk.usShare, questions: talk.questions, openQuestions: talk.openQuestions },
+  };
+}
+
+const asArray = <T>(value: unknown): T[] => (Array.isArray(value) ? (value as T[]) : []);
+const asString = (value: unknown): string => (typeof value === "string" ? value : "");
+
+/** Guarantees every field the recap page reads exists with the right type, so it can't crash on a thin reply. */
+export function normalizeRecap(raw: Partial<MeetingRecap>): MeetingRecap {
+  return {
+    outcome: asString(raw.outcome),
+    commitmentsUs: asArray(raw.commitmentsUs),
+    commitmentsThem: asArray(raw.commitmentsThem),
+    actionItems: asArray<MeetingRecap["actionItems"][number]>(raw.actionItems).map((a) => {
+      const dueDate = /^\d{4}-\d{2}-\d{2}$/.test(asString(a.dueDate)) ? a.dueDate : undefined;
+      return { task: asString(a.task), owner: asString(a.owner), ...(a.deadline ? { deadline: a.deadline } : {}), ...(dueDate ? { dueDate } : {}) };
+    }),
+    keyMoments: asArray<string>(raw.keyMoments),
+    whatWorked: asString(raw.whatWorked),
+    whatToImprove: asString(raw.whatToImprove),
+    nextSteps: asArray<string>(raw.nextSteps),
+    followUpEmail: asString(raw.followUpEmail),
+  };
 }

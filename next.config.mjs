@@ -33,7 +33,24 @@ const nextConfig = {
 
   // Treat chromadb and ML dependencies as external packages (Node.js server only)
   experimental: {
+    // Runs instrumentation.ts at server start (schedules the meeting-data retention sweep).
+    instrumentationHook: true,
     serverComponentsExternalPackages: ["chromadb", "@chroma-core/default-embed", "@xenova/transformers", "onnxruntime-node"],
+  },
+
+  // Basic hardening headers. The microphone is only needed by this app's own pages.
+  async headers() {
+    return [
+      {
+        source: "/:path*",
+        headers: [
+          { key: "X-Frame-Options", value: "DENY" },
+          { key: "X-Content-Type-Options", value: "nosniff" },
+          { key: "Referrer-Policy", value: "strict-origin-when-cross-origin" },
+          { key: "Permissions-Policy", value: "microphone=(self), camera=(), geolocation=()" },
+        ],
+      },
+    ];
   },
 };
 
