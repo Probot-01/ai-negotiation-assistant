@@ -1,0 +1,27 @@
+# Runs the app and its ChromaDB server together. See docs/DEPLOY.md.
+#   cp .env.example .env   # fill in the keys
+#   docker compose up -d --build
+services:
+  app:
+    build: .
+    ports:
+      - "3000:3000"
+    env_file: .env
+    environment:
+      CHROMA_HOST: chroma
+      CHROMA_PORT: "8000"
+    volumes:
+      - app-data:/app/data
+    depends_on:
+      - chroma
+    restart: unless-stopped
+
+  chroma:
+    image: chromadb/chroma:1.5.9
+    volumes:
+      - chroma-data:/data
+    restart: unless-stopped
+
+volumes:
+  app-data:
+  chroma-data:

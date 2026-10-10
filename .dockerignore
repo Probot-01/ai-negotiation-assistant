@@ -1,0 +1,16 @@
+.git
+.github
+.next
+node_modules
+data
+chroma
+tests
+docs
+coverage
+*.tar
+*.log
+.env
+.env.*
+!.env.example
+Dockerfile
+docker-compose.yml
