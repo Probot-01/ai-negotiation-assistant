@@ -45,6 +45,7 @@ export default function RecapPage() {
           commitments: commitments || [],
           dealSheet: dealOutcome?.dealSheet ?? [],
           concessions: dealOutcome?.concessions ?? [],
+          people: dealOutcome?.people ?? [],
           // Local date, so "by Friday" resolves in the user's time zone.
           meetingDate: new Date().toLocaleDateString("en-CA"),
         })

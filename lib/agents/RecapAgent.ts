@@ -78,6 +78,8 @@ Be honest; a 3 is an ordinary performance.
 
 When a final deal sheet and concession log are given (tracked live during the meeting), treat them as the record of where each term ended: outcome must state the final position on each key term and which are agreed versus still open, and the trading score must reflect the logged concessions, especially ones we gave with nothing in return. Check them against the transcript and trust the transcript where they disagree.
 
+When people on their side are listed, outcome must say where each of them stands, and the follow-up email and next steps must be aimed at the decision maker and answer any open objection from a blocker. Use only the people listed; do not invent roles.
+
 Field guidance: outcome is a one-paragraph summary of where the deal stands; keyMoments has 3-7 pivotal moments; nextSteps has 1-8 strategic recommendations; actionItems has at most 20 concrete tasks with owners; followUpEmail is a complete, ready-to-send plain-text email.`;
 
 export class RecapAgent {

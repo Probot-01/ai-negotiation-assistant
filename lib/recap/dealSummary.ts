@@ -1,8 +1,18 @@
 import type { DealOutcome } from "@/types/agents";
 
-/** The live deal sheet and concession log as prompt text; empty when nothing was tracked. */
+/** The live deal sheet, concession log and people on their side as prompt text; empty when nothing was tracked. */
 export function formatDealForRecap(deal: DealOutcome | undefined): string {
-  if (!deal || (deal.dealSheet.length === 0 && deal.concessions.length === 0)) return "";
+  if (!deal) return "";
+  const people = deal.people ?? [];
+  const peopleText = people.length
+    ? `
+PEOPLE ON THEIR SIDE (named by the user; stance as the live coach last read it):
+${people
+  .map(p => `- ${p.name}${p.dealRole ? ` [${p.dealRole}]` : ""}: ${p.stance}${p.caresAbout ? `, cares about ${p.caresAbout}` : ""}`)
+  .join("\n")}
+`
+    : "";
+  if (deal.dealSheet.length === 0 && deal.concessions.length === 0) return peopleText;
   const terms = deal.dealSheet.length
     ? deal.dealSheet
         .map(t => `- ${t.term} [${t.status}] us: ${t.ourPosition || "(not stated)"} | them: ${t.theirPosition || "(not stated)"}${t.theirSpeaker ? ` (${t.theirSpeaker})` : ""}`)
@@ -21,5 +31,5 @@ ${terms}
 
 CONCESSIONS LOGGED (we gave ${ours.length}, ${unpaid} with nothing back; they gave ${deal.concessions.length - ours.length}):
 ${log}
-`;
+${peopleText}`;
 }

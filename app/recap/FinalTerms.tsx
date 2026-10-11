@@ -1,7 +1,7 @@
 "use client";
 
 import React from "react";
-import type { DealOutcome, DealTerm } from "@/types/agents";
+import type { DealOutcome, DealTerm, Stance } from "@/types/agents";
 
 const STATUS_STYLES: Record<DealTerm["status"], string> = {
   open: "bg-neutral-800 text-neutral-300",
@@ -10,10 +10,18 @@ const STATUS_STYLES: Record<DealTerm["status"], string> = {
   stalled: "bg-amber-900/50 text-amber-300",
 };
 
+const STANCE_STYLES: Record<Stance, string> = {
+  supportive: "bg-emerald-900/50 text-emerald-300",
+  neutral: "bg-neutral-800 text-neutral-300",
+  resistant: "bg-rose-900/50 text-rose-300",
+  unclear: "bg-neutral-800 text-neutral-500",
+};
+
 /** Where each term ended up when the meeting closed, and who gave ground on the way. */
 export function FinalTerms({ deal }: { deal: DealOutcome }) {
   const { dealSheet, concessions } = deal;
-  if (dealSheet.length === 0 && concessions.length === 0) return null;
+  const people = deal.people ?? [];
+  if (dealSheet.length === 0 && concessions.length === 0 && people.length === 0) return null;
 
   const agreed = dealSheet.filter(t => t.status === "agreed").length;
   const ours = concessions.filter(c => c.side === "us");
@@ -75,6 +83,22 @@ export function FinalTerms({ deal }: { deal: DealOutcome }) {
                 <span className={c.inReturn ? "text-emerald-400" : "text-amber-400"}>
                   {c.inReturn ? ` (got: ${c.inReturn})` : " (nothing back)"}
                 </span>
+              </li>
+            ))}
+          </ul>
+        </div>
+      )}
+
+      {people.length > 0 && (
+        <div className={dealSheet.length > 0 || concessions.length > 0 ? "mt-5 border-t border-neutral-800 pt-4" : ""}>
+          <h4 className="text-[11px] uppercase tracking-wider text-neutral-500 font-semibold mb-2">Their side</h4>
+          <ul className="space-y-1.5 text-sm">
+            {people.map(p => (
+              <li key={p.name} className="flex flex-wrap items-baseline gap-2">
+                <span className="font-semibold text-neutral-100">{p.name}</span>
+                {p.dealRole && <span className="text-xs text-indigo-300">{p.dealRole}</span>}
+                <span className={`rounded px-1.5 py-0.5 text-[10px] font-bold uppercase ${STANCE_STYLES[p.stance]}`}>{p.stance}</span>
+                {p.caresAbout && <span className="text-xs text-neutral-400">cares about {p.caresAbout}</span>}
               </li>
             ))}
           </ul>

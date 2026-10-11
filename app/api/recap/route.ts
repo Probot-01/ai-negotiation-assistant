@@ -9,7 +9,7 @@ import type { Commitment } from "@/types/commitment";
 import { isValidMeetingId } from "@/lib/security/meetingId";
 import { UsageCapError, withMeeting } from "@/lib/observability/usage";
 import { z } from "zod";
-import { ConcessionSchema, DealTermSchema, type DealOutcome } from "@/types/agents";
+import { ConcessionSchema, DealTermSchema, PersonReadSchema, type DealOutcome } from "@/types/agents";
 
 export const runtime = "nodejs";
 export const maxDuration = 300; // long transcripts can take a few minutes
@@ -28,6 +28,8 @@ const RecapRequestSchema = z.object({
   /** The live deal sheet and concession log as they stood when the meeting ended. */
   dealSheet: z.array(DealTermSchema).max(100).optional().default([]),
   concessions: z.array(ConcessionSchema).max(200).optional().default([]),
+  /** The named people on their side, with their part in the deal and the coach's last read. */
+  people: z.array(PersonReadSchema).max(20).optional().default([]),
 });
 
 export async function POST(req: NextRequest) {
@@ -37,7 +39,11 @@ export async function POST(req: NextRequest) {
       return NextResponse.json({ error: "Missing or invalid fields", details: parsedBody.error.flatten() }, { status: 400 });
     }
     const { meetingId, fullTranscript, meetingDate } = parsedBody.data;
-    const deal: DealOutcome = { dealSheet: parsedBody.data.dealSheet, concessions: parsedBody.data.concessions };
+    const deal: DealOutcome = {
+      dealSheet: parsedBody.data.dealSheet,
+      concessions: parsedBody.data.concessions,
+      people: parsedBody.data.people,
+    };
     const setup = parsedBody.data.setup as unknown as MeetingSetup;
     const strategy = parsedBody.data.strategy as unknown as StrategyBrief;
     const commitments = parsedBody.data.commitments as unknown as Commitment[];

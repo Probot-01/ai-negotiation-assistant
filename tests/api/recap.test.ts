@@ -62,13 +62,24 @@ describe("POST /api/recap with the live deal", () => {
   it("passes the deal sheet and concessions to the recap and keeps them with the meeting history", async () => {
     const res = await call({ ...valid, dealSheet, concessions });
     expect(res.status).toBe(200);
-    expect(agent.run.mock.calls[0][5]).toEqual({ dealSheet, concessions });
+    expect(agent.run.mock.calls[0][5]).toEqual({ dealSheet, concessions, people: [] });
     expect(rag.ingestDocument.mock.calls[0][1]).toContain("- Price [open] us: $50k | them: $42k");
+  });
+
+  it("passes the people on their side with their part in the deal", async () => {
+    const people = [
+      { name: "Priya, CFO", dealRole: "decision maker", stance: "resistant", caresAbout: "price certainty", updatedAt: "2026-10-10T12:00:00Z" },
+    ];
+    const res = await call({ ...valid, dealSheet, concessions, people });
+    expect(res.status).toBe(200);
+    expect(agent.run.mock.calls[0][5].people).toEqual(people);
+    expect(rag.ingestDocument.mock.calls[0][1]).toContain("- Priya, CFO [decision maker]: resistant, cares about price certainty");
+    expect((await call({ ...valid, people: [{ ...people[0], dealRole: "boss" }] })).status).toBe(400);
   });
 
   it("still works without them (older browsers) and rejects a malformed term", async () => {
     expect((await call(valid)).status).toBe(200);
-    expect(agent.run.mock.calls[0][5]).toEqual({ dealSheet: [], concessions: [] });
+    expect(agent.run.mock.calls[0][5]).toEqual({ dealSheet: [], concessions: [], people: [] });
     expect((await call({ ...valid, dealSheet: [{ term: "Price", status: "done" }] })).status).toBe(400);
   });
 });
