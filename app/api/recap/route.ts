@@ -1,5 +1,6 @@
 import { NextRequest, NextResponse } from "next/server";
 import { RecapAgent } from "@/lib/agents/RecapAgent";
+import { formatDealForRecap } from "@/lib/recap/dealSummary";
 import { ingestDocument } from "@/lib/rag/retrieve";
 import { isRateLimitError } from "@/lib/llm";
 import type { MeetingSetup } from "@/types/meeting";
@@ -8,6 +9,7 @@ import type { Commitment } from "@/types/commitment";
 import { isValidMeetingId } from "@/lib/security/meetingId";
 import { UsageCapError, withMeeting } from "@/lib/observability/usage";
 import { z } from "zod";
+import { ConcessionSchema, DealTermSchema, type DealOutcome } from "@/types/agents";
 
 export const runtime = "nodejs";
 export const maxDuration = 300; // long transcripts can take a few minutes
@@ -23,6 +25,9 @@ const RecapRequestSchema = z.object({
   commitments: z.array(z.record(z.string(), z.unknown())).max(500).optional().default([]),
   /** The meeting's date (YYYY-MM-DD) in the user's time zone, for turning "Friday" into a date. */
   meetingDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional(),
+  /** The live deal sheet and concession log as they stood when the meeting ended. */
+  dealSheet: z.array(DealTermSchema).max(100).optional().default([]),
+  concessions: z.array(ConcessionSchema).max(200).optional().default([]),
 });
 
 export async function POST(req: NextRequest) {
@@ -32,6 +37,7 @@ export async function POST(req: NextRequest) {
       return NextResponse.json({ error: "Missing or invalid fields", details: parsedBody.error.flatten() }, { status: 400 });
     }
     const { meetingId, fullTranscript, meetingDate } = parsedBody.data;
+    const deal: DealOutcome = { dealSheet: parsedBody.data.dealSheet, concessions: parsedBody.data.concessions };
     const setup = parsedBody.data.setup as unknown as MeetingSetup;
     const strategy = parsedBody.data.strategy as unknown as StrategyBrief;
     const commitments = parsedBody.data.commitments as unknown as Commitment[];
@@ -44,7 +50,7 @@ export async function POST(req: NextRequest) {
     }
 
     const agent = new RecapAgent();
-    const recap = await withMeeting(meetingId, () => agent.run(setup, fullTranscript, strategy, commitments, meetingDate));
+    const recap = await withMeeting(meetingId, () => agent.run(setup, fullTranscript, strategy, commitments, meetingDate, deal));
 
     // This enables future meetings with this same counterparty to retrieve history from this meeting via RAG — 
     // 'what did they say about budget in the last meeting?' becomes answerable.
@@ -63,7 +69,7 @@ ${recap.whatToImprove}
 
 ACTION ITEMS:
 ${JSON.stringify(recap.actionItems, null, 2)}
-
+${formatDealForRecap(deal)}
 FULL TRANSCRIPT:
 ${fullTranscript}
     `.trim();

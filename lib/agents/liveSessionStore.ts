@@ -34,6 +34,12 @@ export interface LiveSession {
   analysisTimer: ReturnType<typeof setTimeout> | null;
   /** Insights produced while no stream was open; returned by the next POST instead. */
   undeliveredInsights: LiveInsight[];
+  /**
+   * Goes up whenever the live state (deal sheet, walk-away, concessions, commitments) changes.
+   * Streamed results and request responses travel separately, so the browser uses it to ignore
+   * an older snapshot that arrives after a newer one.
+   */
+  version: number;
 }
 
 export const liveSessions = new Map<string, LiveSession>();

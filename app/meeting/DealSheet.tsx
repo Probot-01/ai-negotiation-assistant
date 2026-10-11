@@ -20,7 +20,16 @@ export function isGivingOneWay(concessions: Concession[]): boolean {
 }
 
 /** Live list of negotiated terms with each side's latest position, plus a concession log. */
-export function DealSheet({ terms, concessions }: { terms: DealTerm[]; concessions: Concession[] }) {
+export function DealSheet({
+  terms,
+  concessions,
+  nameOfVoice = () => undefined,
+}: {
+  terms: DealTerm[];
+  concessions: Concession[];
+  /** The name the user gave a voice on their side, if any. */
+  nameOfVoice?: (voice: string | undefined) => string | undefined;
+}) {
   const [tab, setTab] = useState<"terms" | "concessions">("terms");
   const seenRef = useRef<Map<string, string>>(new Map());
   const [highlighted, setHighlighted] = useState<Set<string>>(new Set());
@@ -88,7 +97,7 @@ export function DealSheet({ terms, concessions }: { terms: DealTerm[]; concessio
                   <div className="flex items-center justify-between gap-2 mb-1">
                     <span className="font-semibold text-neutral-100 text-sm truncate">{c.term}</span>
                     <span className={`shrink-0 text-[10px] font-bold uppercase ${c.side === "us" ? "text-indigo-400" : "text-neutral-400"}`}>
-                      {c.side === "us" ? "We gave" : "They gave"}
+                      {c.side === "us" ? "We gave" : `${nameOfVoice(c.voice) ?? "They"} gave`}
                     </span>
                   </div>
                   <p className="text-neutral-300">{c.from ? `${c.from} → ${c.to}` : c.to}</p>
@@ -122,7 +131,10 @@ export function DealSheet({ terms, concessions }: { terms: DealTerm[]; concessio
                 <span className="text-indigo-400 font-bold uppercase text-[10px] pt-px">Us</span>
                 <span className="text-neutral-300">{t.ourPosition || <span className="text-neutral-600 italic">not stated</span>}</span>
                 <span className="text-neutral-400 font-bold uppercase text-[10px] pt-px">Them</span>
-                <span className="text-neutral-300">{t.theirPosition || <span className="text-neutral-600 italic">not stated</span>}</span>
+                <span className="text-neutral-300">
+                  {t.theirPosition || <span className="text-neutral-600 italic">not stated</span>}
+                  {t.theirPosition && t.theirSpeaker && <span className="text-neutral-500"> ({t.theirSpeaker})</span>}
+                </span>
               </div>
             </div>
           ))

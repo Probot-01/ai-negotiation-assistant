@@ -7,10 +7,11 @@ import type { MeetingRecap } from "@/types/recap";
 import { ErrorBoundary } from "@/components/ErrorBoundary";
 import { DeleteMeetingDataButton } from "@/components/privacy/DeleteMeetingDataButton";
 import { CoachingScoreCard } from "./CoachingScoreCard";
+import { FinalTerms } from "./FinalTerms";
 import { buildActionItemsIcs, type DatedItem } from "@/lib/recap/ics";
 
 export default function RecapPage() {
-  const { meetingId, setup, fullTranscript, strategy, commitments, clearMeetingData } = useMeeting();
+  const { meetingId, setup, fullTranscript, strategy, commitments, dealOutcome, clearMeetingData } = useMeeting();
   const router = useRouter();
 
   const [recap, setRecap] = useState<MeetingRecap | null>(null);
@@ -42,6 +43,8 @@ export default function RecapPage() {
           fullTranscript,
           strategy,
           commitments: commitments || [],
+          dealSheet: dealOutcome?.dealSheet ?? [],
+          concessions: dealOutcome?.concessions ?? [],
           // Local date, so "by Friday" resolves in the user's time zone.
           meetingDate: new Date().toLocaleDateString("en-CA"),
         })
@@ -245,6 +248,12 @@ ${recap.nextSteps.map(s => `- ${s}`).join("\n")}
         {recap.coachingScore && (
           <ErrorBoundary fallbackMessage="Failed to load the coaching score.">
             <CoachingScoreCard score={recap.coachingScore} />
+          </ErrorBoundary>
+        )}
+
+        {dealOutcome && (
+          <ErrorBoundary fallbackMessage="Failed to load the final terms.">
+            <FinalTerms deal={dealOutcome} />
           </ErrorBoundary>
         )}
         

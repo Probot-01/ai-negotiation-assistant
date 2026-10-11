@@ -50,3 +50,25 @@ describe("POST /api/recap", () => {
     expect(agent.run.mock.calls[0][4]).toBe("2026-10-10");
   });
 });
+
+describe("POST /api/recap with the live deal", () => {
+  const dealSheet = [
+    { term: "Price", category: "price", ourPosition: "$50k", theirPosition: "$42k", status: "open", updatedAt: "2026-10-10T12:00:00Z" },
+  ];
+  const concessions = [
+    { id: "c1", side: "us", term: "Price", from: "$55k", to: "$50k", inReturn: "", timestamp: "2026-10-10T12:00:00Z" },
+  ];
+
+  it("passes the deal sheet and concessions to the recap and keeps them with the meeting history", async () => {
+    const res = await call({ ...valid, dealSheet, concessions });
+    expect(res.status).toBe(200);
+    expect(agent.run.mock.calls[0][5]).toEqual({ dealSheet, concessions });
+    expect(rag.ingestDocument.mock.calls[0][1]).toContain("- Price [open] us: $50k | them: $42k");
+  });
+
+  it("still works without them (older browsers) and rejects a malformed term", async () => {
+    expect((await call(valid)).status).toBe(200);
+    expect(agent.run.mock.calls[0][5]).toEqual({ dealSheet: [], concessions: [] });
+    expect((await call({ ...valid, dealSheet: [{ term: "Price", status: "done" }] })).status).toBe(400);
+  });
+});

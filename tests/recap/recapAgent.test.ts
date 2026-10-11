@@ -85,3 +85,40 @@ describe("normalizeRecap and buildCoachingScore", () => {
     expect(buildCoachingScore([], { usShare: 0, questions: 0, openQuestions: 0 })).toBeUndefined();
   });
 });
+
+describe("parseTranscriptLines with named speakers", () => {
+  it("reads 'Counterparty (Priya, CFO):' lines as their side", () => {
+    expect(parseTranscriptLines("Me: Hello\nCounterparty (Priya, CFO): Hi\nCounterparty (Speaker 2): Hey")).toEqual([
+      { speaker: "us", text: "Hello" },
+      { speaker: "them", text: "Hi" },
+      { speaker: "them", text: "Hey" },
+    ]);
+  });
+});
+
+describe("RecapAgent with the live deal", () => {
+  it("gives the model the final terms and the concession tally", async () => {
+    await new RecapAgent().run({} as MeetingSetup, transcript, {} as StrategyBrief, [], "2026-10-10", {
+      dealSheet: [
+        { term: "Price", category: "price", ourPosition: "50k", theirPosition: "42k", theirSpeaker: "Priya, CFO", status: "open", updatedAt: "" },
+        { term: "Term length", category: "timeline", ourPosition: "12 months", theirPosition: "12 months", status: "agreed", updatedAt: "" },
+      ],
+      concessions: [
+        { id: "1", side: "us", term: "Price", from: "55k", to: "50k", inReturn: "", timestamp: "" },
+        { id: "2", side: "them", term: "Price", from: "38k", to: "42k", inReturn: "faster signature", timestamp: "" },
+      ],
+    });
+    const prompt = llm.generateJson.mock.calls[0][0].prompt as string;
+    expect(prompt).toContain("FINAL DEAL SHEET");
+    expect(prompt).toContain("- Price [open] us: 50k | them: 42k (Priya, CFO)");
+    expect(prompt).toContain("- Term length [agreed] us: 12 months | them: 12 months");
+    expect(prompt).toContain("we gave 1, 1 with nothing back; they gave 1");
+    expect(prompt).toContain("- WE moved on Price: 55k -> 50k (nothing in return)");
+    expect(prompt).toContain("- THEY moved on Price: 38k -> 42k (in return: faster signature)");
+  });
+
+  it("leaves the deal sections out when nothing was tracked", async () => {
+    await new RecapAgent().run({} as MeetingSetup, transcript, {} as StrategyBrief, [], "2026-10-10", { dealSheet: [], concessions: [] });
+    expect(llm.generateJson.mock.calls[0][0].prompt).not.toContain("FINAL DEAL SHEET");
+  });
+});

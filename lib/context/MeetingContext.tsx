@@ -5,6 +5,7 @@ import type { MeetingSetup } from "@/types/meeting";
 import type { ResearchSummary } from "@/types/research";
 import type { StrategyBrief } from "@/types/strategy";
 import type { Commitment } from "@/types/commitment";
+import type { DealOutcome } from "@/types/agents";
 import { clearLiveSnapshots } from "@/lib/context/liveSnapshot";
 
 interface MeetingContextType {
@@ -14,9 +15,11 @@ interface MeetingContextType {
   strategy: StrategyBrief | null;
   fullTranscript: string | null;
   commitments: Commitment[] | null;
+  /** The live deal sheet and concessions when the meeting ended. */
+  dealOutcome: DealOutcome | null;
   setMeetingData: (meetingId: string, setup: MeetingSetup) => void;
   setAnalysisData: (research: ResearchSummary, strategy: StrategyBrief) => void;
-  setRecapData: (transcript: string, commitments: Commitment[]) => void;
+  setRecapData: (transcript: string, commitments: Commitment[], dealOutcome?: DealOutcome) => void;
   clearMeetingData: () => void;
 }
 
@@ -29,6 +32,7 @@ export function MeetingProvider({ children }: { children: React.ReactNode }) {
   const [strategy, setStrategy] = useState<StrategyBrief | null>(null);
   const [fullTranscript, setFullTranscript] = useState<string | null>(null);
   const [commitments, setCommitments] = useState<Commitment[] | null>(null);
+  const [dealOutcome, setDealOutcome] = useState<DealOutcome | null>(null);
   const [isInitialized, setIsInitialized] = useState(false);
 
   // Persist to localStorage so accidental refreshes don't lose the setup
@@ -39,6 +43,7 @@ export function MeetingProvider({ children }: { children: React.ReactNode }) {
     const storedStrategy = localStorage.getItem("meetingStrategy");
     const storedTranscript = localStorage.getItem("meetingTranscript");
     const storedCommitments = localStorage.getItem("meetingCommitments");
+    const storedDeal = localStorage.getItem("meetingDealOutcome");
     
     if (storedId && storedSetup) {
       try {
@@ -60,6 +65,9 @@ export function MeetingProvider({ children }: { children: React.ReactNode }) {
     if (storedCommitments) {
       try { setCommitments(JSON.parse(storedCommitments)); } catch {}
     }
+    if (storedDeal) {
+      try { setDealOutcome(JSON.parse(storedDeal)); } catch {}
+    }
     
     setIsInitialized(true);
   }, []);
@@ -71,12 +79,14 @@ export function MeetingProvider({ children }: { children: React.ReactNode }) {
     setStrategy(null);
     setFullTranscript(null);
     setCommitments(null);
+    setDealOutcome(null);
     localStorage.setItem("meetingId", id);
     localStorage.setItem("meetingSetup", JSON.stringify(newSetup));
     localStorage.removeItem("meetingResearch");
     localStorage.removeItem("meetingStrategy");
     localStorage.removeItem("meetingTranscript");
     localStorage.removeItem("meetingCommitments");
+    localStorage.removeItem("meetingDealOutcome");
     clearLiveSnapshots();
   };
 
@@ -92,11 +102,14 @@ export function MeetingProvider({ children }: { children: React.ReactNode }) {
     }
   };
 
-  const setRecapData = (transcript: string, newCommitments: Commitment[]) => {
+  const setRecapData = (transcript: string, newCommitments: Commitment[], newDeal?: DealOutcome) => {
     setFullTranscript(transcript);
     setCommitments(newCommitments);
+    setDealOutcome(newDeal ?? null);
     localStorage.setItem("meetingTranscript", transcript);
     localStorage.setItem("meetingCommitments", JSON.stringify(newCommitments));
+    if (newDeal) localStorage.setItem("meetingDealOutcome", JSON.stringify(newDeal));
+    else localStorage.removeItem("meetingDealOutcome");
   };
 
   const clearMeetingData = () => {
@@ -106,12 +119,14 @@ export function MeetingProvider({ children }: { children: React.ReactNode }) {
     setStrategy(null);
     setFullTranscript(null);
     setCommitments(null);
+    setDealOutcome(null);
     localStorage.removeItem("meetingId");
     localStorage.removeItem("meetingSetup");
     localStorage.removeItem("meetingResearch");
     localStorage.removeItem("meetingStrategy");
     localStorage.removeItem("meetingTranscript");
     localStorage.removeItem("meetingCommitments");
+    localStorage.removeItem("meetingDealOutcome");
     clearLiveSnapshots();
   };
 
@@ -120,7 +135,7 @@ export function MeetingProvider({ children }: { children: React.ReactNode }) {
   }
 
   return (
-    <MeetingContext.Provider value={{ meetingId, setup, research, strategy, fullTranscript, commitments, setMeetingData, setAnalysisData, setRecapData, clearMeetingData }}>
+    <MeetingContext.Provider value={{ meetingId, setup, research, strategy, fullTranscript, commitments, dealOutcome, setMeetingData, setAnalysisData, setRecapData, clearMeetingData }}>
       {children}
     </MeetingContext.Provider>
   );

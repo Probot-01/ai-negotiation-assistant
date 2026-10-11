@@ -4,6 +4,8 @@ import { computeTalkStats, type SpokenLine } from "@/lib/agents/talkStats";
 import type { MeetingSetup } from "@/types/meeting";
 import type { StrategyBrief } from "@/types/strategy";
 import type { Commitment } from "@/types/commitment";
+import type { DealOutcome } from "@/types/agents";
+import { formatDealForRecap } from "@/lib/recap/dealSummary";
 
 const COMMITMENT_SCHEMA = {
   type: "object",
@@ -74,6 +76,8 @@ coaching scores our side's negotiating, each dimension 1-5 with one sentence of 
 - walkAway: did we hold our walk-away point? Score 5 if it was never tested.
 Be honest; a 3 is an ordinary performance.
 
+When a final deal sheet and concession log are given (tracked live during the meeting), treat them as the record of where each term ended: outcome must state the final position on each key term and which are agreed versus still open, and the trading score must reflect the logged concessions, especially ones we gave with nothing in return. Check them against the transcript and trust the transcript where they disagree.
+
 Field guidance: outcome is a one-paragraph summary of where the deal stands; keyMoments has 3-7 pivotal moments; nextSteps has 1-8 strategic recommendations; actionItems has at most 20 concrete tasks with owners; followUpEmail is a complete, ready-to-send plain-text email.`;
 
 export class RecapAgent {
@@ -82,7 +86,8 @@ export class RecapAgent {
     fullTranscript: string,
     strategy: StrategyBrief,
     commitments: Commitment[],
-    meetingDate: string = new Date().toISOString().slice(0, 10)
+    meetingDate: string = new Date().toISOString().slice(0, 10),
+    deal?: DealOutcome
   ): Promise<MeetingRecap> {
     const talk = computeTalkStats(parseTranscriptLines(fullTranscript));
     // The whole transcript goes in: Claude's context window holds even long meetings.
@@ -97,7 +102,7 @@ EXTRACTED COMMITMENTS:
 ${JSON.stringify(commitments || [], null, 2)}
 
 MEETING DATE: ${meetingDate}
-
+${formatDealForRecap(deal)}
 MEASURED FROM THE TRANSCRIPT:
 - Our share of talking: ${Math.round(talk.usShare * 100)}%
 - Questions we asked: ${talk.questions} (${talk.openQuestions} open)
@@ -143,7 +148,8 @@ export function parseTranscriptLines(transcript: string): SpokenLine[] {
   return transcript
     .split("\n")
     .map((line) => {
-      const m = line.match(/^\s*(Me|Counterparty)\s*:\s*(.*)$/i);
+      // "Counterparty (Priya, CFO): ..." when the user named the speaker.
+      const m = line.match(/^\s*(Me|Counterparty)(?:\s*\((?:[^()]|\([^()]*\))*\))?\s*:\s*(.*)$/i);
       if (!m || !m[2].trim()) return null;
       return { speaker: m[1].toLowerCase() === "me" ? "us" : "them", text: m[2].trim() } as SpokenLine;
     })

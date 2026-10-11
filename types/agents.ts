@@ -57,6 +57,32 @@ export interface StrategyResult {
 export const TranscriptSegmentSchema = z.object({
   speaker: z.enum(["us", "them"]),
   text: z.string().min(1),
+  /** Which voice on their side said it, so a name the user gives later applies to it. */
+  voice: z.string().max(20).optional(),
+});
+
+/** A deal sheet term as the browser keeps it (see DealTerm). */
+export const DealTermSchema = z.object({
+  term: z.string().max(200),
+  category: z.enum(["price", "timeline", "scope", "payment", "legal", "other"]),
+  ourPosition: z.string().max(1000),
+  theirPosition: z.string().max(1000),
+  theirSpeaker: z.string().max(200).optional(),
+  status: z.enum(["open", "converging", "agreed", "stalled"]),
+  updatedAt: z.string().max(40),
+});
+
+/** A logged concession as the browser keeps it (see Concession). */
+export const ConcessionSchema = z.object({
+  id: z.string().max(100),
+  side: z.enum(["us", "them"]),
+  term: z.string().max(200),
+  from: z.string().max(1000),
+  to: z.string().max(1000),
+  inReturn: z.string().max(1000),
+  quote: z.string().max(2000).optional(),
+  voice: z.string().max(20).optional(),
+  timestamp: z.string().max(40),
 });
 
 /**
@@ -65,19 +91,7 @@ export const TranscriptSegmentSchema = z.object({
  */
 const LiveResumeSchema = z.object({
   turns: z.array(TranscriptSegmentSchema).max(300).default([]),
-  dealSheet: z
-    .array(
-      z.object({
-        term: z.string().max(200),
-        category: z.enum(["price", "timeline", "scope", "payment", "legal", "other"]),
-        ourPosition: z.string().max(1000),
-        theirPosition: z.string().max(1000),
-        status: z.enum(["open", "converging", "agreed", "stalled"]),
-        updatedAt: z.string().max(40),
-      })
-    )
-    .max(100)
-    .default([]),
+  dealSheet: z.array(DealTermSchema).max(100).default([]),
   walkAway: z
     .object({
       level: z.enum(["unknown", "safe", "approaching", "crossed"]),
@@ -89,21 +103,7 @@ const LiveResumeSchema = z.object({
     })
     .nullable()
     .default(null),
-  concessions: z
-    .array(
-      z.object({
-        id: z.string().max(100),
-        side: z.enum(["us", "them"]),
-        term: z.string().max(200),
-        from: z.string().max(1000),
-        to: z.string().max(1000),
-        inReturn: z.string().max(1000),
-        quote: z.string().max(2000).optional(),
-        timestamp: z.string().max(40),
-      })
-    )
-    .max(200)
-    .default([]),
+  concessions: z.array(ConcessionSchema).max(200).default([]),
   commitments: z
     .array(
       z.object({
@@ -113,6 +113,7 @@ const LiveResumeSchema = z.object({
         timestamp: z.string().max(40),
         confirmed: z.boolean(),
         quoteVerified: z.boolean().optional(),
+        speakerVoice: z.string().max(20).optional(),
       })
     )
     .max(200)
@@ -122,10 +123,21 @@ const LiveResumeSchema = z.object({
 
 export type LiveResume = z.infer<typeof LiveResumeSchema>;
 
+/** The deal as it stood when the meeting ended: the live deal sheet and the concession log. */
+export interface DealOutcome {
+  dealSheet: DealTerm[];
+  concessions: Concession[];
+}
+
 export const AnalyzeRequestSchema = z.object({
   meetingId: z.string().min(1),
   /** Every final transcript segment the client has collected since its last successful call. May be empty (flush request). */
   segments: z.array(TranscriptSegmentSchema).max(500).default([]),
+  /** Names the user gave to voices on their side ("2" -> "Priya (CFO)"). Sent on every call; the latest wins. */
+  speakerNames: z
+    .record(z.string().max(20), z.string().max(120))
+    .refine(m => Object.keys(m).length <= 20, "Too many speakers")
+    .optional(),
   /** True when the client starts a fresh live session; resets the server-side conversation. */
   isFirstCall: z.boolean().optional(),
   /** The user's meeting plan. Required when the server has no session for this meetingId (first call, or after a server restart). */
@@ -158,6 +170,8 @@ export interface DealTerm {
   ourPosition: string;
   /** Their latest stated position; empty string if they haven't stated one. */
   theirPosition: string;
+  /** Who on their side stated it, when the user named that person. */
+  theirSpeaker?: string;
   status: "open" | "converging" | "agreed" | "stalled";
   /** ISO time the server last saw either position or the status change. */
   updatedAt: string;
@@ -193,6 +207,8 @@ export interface Concession {
   inReturn: string;
   /** Verbatim words from the transcript, when the quote could be found there. */
   quote?: string;
+  /** Voice on their side the quote came from (see TranscriptSegmentSchema.voice). */
+  voice?: string;
   timestamp: string;
 }
 
