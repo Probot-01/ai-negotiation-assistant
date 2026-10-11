@@ -14,6 +14,18 @@ import { TalkTimeCoach } from "./TalkTimeCoach";
 import { InsightFeedback, sendInsightFeedback, type Vote } from "./InsightFeedback";
 import { CoachOverlay } from "./CoachOverlay";
 import { loadLiveSnapshot, saveLiveSnapshot, type TranscriptSegment } from "@/lib/context/liveSnapshot";
+import { SpeakerNames } from "./SpeakerNames";
+import {
+  contactsFromSetup,
+  namesForCoach,
+  plainProfile,
+  sideOf,
+  theirLabel,
+  theirVoices,
+  voiceKeyOf,
+  type SpeakerNames as SpeakerNameMap,
+  type SpeakerProfile,
+} from "@/lib/context/speakers";
 
 type SpeakerMapping = "me" | "them"; // 'me' == 'us' in API
 type InsightWithFade = LiveInsight & { faded?: boolean };
@@ -21,6 +33,8 @@ type InsightWithFade = LiveInsight & { faded?: boolean };
 interface OutgoingSegment {
   speaker: "us" | "them";
   text: string;
+  /** Which voice on their side, so a name given later applies to it. */
+  voice?: string;
 }
 
 /** Longest a non-urgent tip waits for a natural pause before it is shown anyway. */
@@ -35,6 +49,7 @@ export function LiveMonitorPanel() {
   
   const [isListening, setIsListening] = useState(false);
   const [speaker0Is, setSpeaker0Is] = useState<SpeakerMapping>("me");
+  const [speakerNames, setSpeakerNames] = useState<SpeakerNameMap>({});
   
   const { consentGranted, ensureConsent, consentDialog } = useRecordingConsent({
     meetingId,
@@ -71,6 +86,8 @@ export function LiveMonitorPanel() {
 
   // Live analysis queue. Every final segment is queued and sent in batches; nothing is dropped.
   const speaker0IsRef = useRef<SpeakerMapping>(speaker0Is);
+  const speakerNamesRef = useRef<SpeakerNameMap>(speakerNames);
+  speakerNamesRef.current = speakerNames;
   const outgoingRef = useRef<OutgoingSegment[]>([]);
   const analyzeInFlightRef = useRef(false);
   const serverHasPendingRef = useRef(false);
@@ -92,6 +109,7 @@ export function LiveMonitorPanel() {
     const snap = loadLiveSnapshot(meetingId);
     if (snap && snap.transcript.length > 0) {
       setSpeaker0Is(snap.speaker0Is);
+      setSpeakerNames(snap.speakerNames);
       setTranscript(snap.transcript);
       setInsights(snap.insights);
       setCommitments(snap.commitments);
@@ -105,16 +123,45 @@ export function LiveMonitorPanel() {
 
   useEffect(() => {
     if (!meetingId || !restored) return;
-    saveLiveSnapshot(meetingId, { speaker0Is, transcript, insights, commitments, dealSheet, walkAway, concessions });
-  }, [meetingId, restored, speaker0Is, transcript, insights, commitments, dealSheet, walkAway, concessions]);
+    saveLiveSnapshot(meetingId, { speaker0Is, speakerNames, transcript, insights, commitments, dealSheet, walkAway, concessions });
+  }, [meetingId, restored, speaker0Is, speakerNames, transcript, insights, commitments, dealSheet, walkAway, concessions]);
 
-  const toSpeaker = (speakerId: number): "us" | "them" =>
-    (speakerId === 0) === (speaker0Is === "me") ? "us" : "them";
+  const toSpeaker = (speakerId: number): "us" | "them" => sideOf(speakerId, speaker0Is);
 
   const spokenLines = useMemo(
-    () => transcript.map(s => ({ speaker: (s.speakerId === 0) === (speaker0Is === "me") ? "us" as const : "them" as const, text: s.text })),
+    () => transcript.map(s => ({ speaker: sideOf(s.speakerId, speaker0Is), text: s.text })),
     [transcript, speaker0Is]
   );
+
+  // Several people can speak for the other side; each voice can be given a name.
+  const voices = useMemo(() => theirVoices(transcript, speaker0Is), [transcript, speaker0Is]);
+  const contacts = useMemo(() => contactsFromSetup(setup), [setup]);
+  const lastSaid = useMemo(() => {
+    const out: Record<string, string> = {};
+    for (const seg of transcript) {
+      if (sideOf(seg.speakerId, speaker0Is) === "them") out[voiceKeyOf(seg)] = seg.text.slice(-60);
+    }
+    return out;
+  }, [transcript, speaker0Is]);
+
+  const labelOf = (seg: Pick<TranscriptSegment, "speakerId" | "voice">): string =>
+    sideOf(seg.speakerId, speaker0Is) === "us" ? "Me" : theirLabel(voiceKeyOf(seg), speakerNames, voices);
+
+  /** A transcript line for the recap and questions: "Me: ...", "Counterparty (Priya, CFO): ..." or "Counterparty (Speaker 2): ...". */
+  const transcriptLine = (seg: TranscriptSegment): string => {
+    if (sideOf(seg.speakerId, speaker0Is) === "us") return `Me: ${seg.text}`;
+    const key = voiceKeyOf(seg);
+    const who = plainProfile(speakerNames[key]) || (voices.length > 1 ? theirLabel(key, {}, voices) : "");
+    return `Counterparty${who ? ` (${who})` : ""}: ${seg.text}`;
+  };
+
+  /** First name-ish label for a voice on their side, for "Priya said:"; "They" when unnamed. */
+  const nameOfVoice = (voice: string | undefined): string | undefined =>
+    voice !== undefined ? speakerNames[voice]?.name.trim() || undefined : undefined;
+
+  const renameVoice = (voice: string, profile: SpeakerProfile) => {
+    setSpeakerNames(prev => ({ ...prev, [voice]: profile }));
+  };
 
   const showInsights = (list: InsightWithFade[]) => {
     if (list.length === 0) return;
@@ -137,16 +184,24 @@ export function LiveMonitorPanel() {
     showInsights(held);
   };
 
+  // The newest live state applied so far; an older snapshot arriving late must not overwrite it.
+  const stateVersionRef = useRef(-1);
+
   const applyAnalysis = (data: {
     insights?: LiveInsight[];
     commitments?: Commitment[];
     dealSheet?: DealTerm[];
     walkAway?: WalkAwayStatus | null;
     concessions?: Concession[];
+    version?: number;
   }) => {
-    if (data.dealSheet) setDealSheet(data.dealSheet);
-    if (data.concessions) setConcessions(data.concessions);
-    if (data.walkAway !== undefined) setWalkAway(data.walkAway);
+    const stale = typeof data.version === "number" && data.version < stateVersionRef.current;
+    if (typeof data.version === "number" && !stale) stateVersionRef.current = data.version;
+    if (!stale) {
+      if (data.dealSheet) setDealSheet(data.dealSheet);
+      if (data.concessions) setConcessions(data.concessions);
+      if (data.walkAway !== undefined) setWalkAway(data.walkAway);
+    }
     if (data.insights?.length) {
       const fresh: InsightWithFade[] = data.insights.map((i: LiveInsight) => ({ ...i, faded: false }));
       // Urgent tips show now; the rest wait for a pause while audio is live.
@@ -159,7 +214,7 @@ export function LiveMonitorPanel() {
         if (!holdTimerRef.current) holdTimerRef.current = setTimeout(releaseHeldInsights, MAX_HOLD_FOR_PAUSE_MS);
       }
     }
-    if (data.commitments?.length) {
+    if (!stale && data.commitments?.length) {
       const serverCommitments = data.commitments;
       // Keep the user's confirm ticks; the server doesn't know about them.
       setCommitments(prev => serverCommitments.map(c => ({
@@ -198,7 +253,10 @@ export function LiveMonitorPanel() {
   const buildResume = (): LiveResume | undefined => {
     if (isFirstCallRef.current) return undefined;
     return {
-      turns: transcript.filter(s => s.text.trim()).slice(-300).map(s => ({ speaker: toSpeaker(s.speakerId), text: s.text })),
+      turns: transcript.filter(s => s.text.trim()).slice(-300).map(s => {
+        const speaker = toSpeaker(s.speakerId);
+        return speaker === "them" ? { speaker, text: s.text, voice: voiceKeyOf(s) } : { speaker, text: s.text };
+      }),
       dealSheet,
       walkAway,
       concessions,
@@ -222,6 +280,7 @@ export function LiveMonitorPanel() {
           meetingId,
           segments,
           isFirstCall: isFirstCallRef.current,
+          speakerNames: namesForCoach(speakerNamesRef.current),
           context: sendContext && setup ? { setup, research, strategy, resume: buildResume() } : undefined,
         })
       });
@@ -230,6 +289,8 @@ export function LiveMonitorPanel() {
         // Server lost the session (restart). Segments were not stored: requeue and resend with the plan.
         outgoingRef.current.unshift(...segments);
         needsContextRef.current = true;
+        // The new server session counts its state versions from scratch.
+        stateVersionRef.current = -1;
         return;
       }
       // From here on the server has stored the segments, even if the analysis itself failed.
@@ -303,7 +364,7 @@ export function LiveMonitorPanel() {
         if (heldInsightsRef.current.length) releaseHeldInsights()
       },
       
-      onTranscript: (text, speakerNum, isFinal) => {
+      onTranscript: (text, speakerNum, isFinal, voice) => {
         if (!isFinal) {
           setInterim(prev => ({ ...prev, [speakerNum]: text }))
           return
@@ -318,7 +379,7 @@ export function LiveMonitorPanel() {
           // Add to transcript display
           setTranscript(prev => {
             const last = prev[prev.length - 1];
-            if (last && last.speakerId === speakerNum) {
+            if (last && last.speakerId === speakerNum && (last.voice ?? last.speakerId) === voice) {
               return [
                 ...prev.slice(0, -1),
                 { ...last, text: last.text + ' ' + text.trim() }
@@ -327,6 +388,7 @@ export function LiveMonitorPanel() {
             return [...prev, {
               id: Math.random().toString(36).substring(7),
               speakerId: speakerNum,
+              voice,
               text: text.trim(),
               isFinal: true
             }];
@@ -335,8 +397,12 @@ export function LiveMonitorPanel() {
           // Queue for the live coach; the flush timer sends everything queued in one batch.
           const trimmed = text.trim();
           if (trimmed) {
-            const resolvedSpeaker = (speakerNum === 0) === (speaker0IsRef.current === "me") ? 'us' : 'them';
-            outgoingRef.current.push({ speaker: resolvedSpeaker, text: trimmed });
+            const resolvedSpeaker = sideOf(speakerNum, speaker0IsRef.current);
+            outgoingRef.current.push(
+              resolvedSpeaker === 'them'
+                ? { speaker: resolvedSpeaker, text: trimmed, voice: voiceKeyOf({ speakerId: speakerNum, voice }) }
+                : { speaker: resolvedSpeaker, text: trimmed }
+            );
             // A number from their side may cross the walk-away point: send it now for the instant check.
             if (resolvedSpeaker === 'them' && /\d/.test(trimmed)) void flushRef.current();
           }
@@ -371,10 +437,7 @@ export function LiveMonitorPanel() {
 
     setIsQuerying(true);
     try {
-      const currentTranscript = transcript.map(s => {
-        const mapped = s.speakerId === 0 ? (speaker0Is === "me" ? "Me" : "Counterparty") : (speaker0Is === "me" ? "Counterparty" : "Me");
-        return `${mapped}: ${s.text}`;
-      }).join('\n');
+      const currentTranscript = transcript.map(transcriptLine).join('\n');
 
       const res = await fetch("/api/query", {
         method: "POST",
@@ -409,17 +472,14 @@ export function LiveMonitorPanel() {
   };
 
   const handleEndMeeting = () => {
-    const fullTranscript = transcript.map(s => {
-      const mapped = s.speakerId === 0 ? (speaker0Is === "me" ? "Me" : "Counterparty") : (speaker0Is === "me" ? "Counterparty" : "Me");
-      return `${mapped}: ${s.text}`;
-    }).join("\n");
+    const fullTranscript = transcript.map(transcriptLine).join("\n");
     
     if (!fullTranscript || fullTranscript.trim().length < 10) {
       alert('No transcript recorded yet. Please record some of the meeting before ending.');
       return;
     }
 
-    setRecapData(fullTranscript, commitments);
+    setRecapData(fullTranscript, commitments, { dealSheet, concessions });
     
     stopListening();
     router.push("/recap"); 
@@ -509,15 +569,15 @@ export function LiveMonitorPanel() {
             </div>
           </div>
           
+          <SpeakerNames voices={voices} names={speakerNames} contacts={contacts} lastSaid={lastSaid} onChange={renameVoice} />
+
           <div className="flex-1 overflow-y-auto p-4 space-y-3 custom-scrollbar relative">
             {transcript.length === 0 && (
               <p className="text-neutral-600 text-sm italic text-center mt-10">Start listening to transcribe audio...</p>
             )}
             {transcript.map((seg) => {
-              const mapped = seg.speakerId === 0 
-                ? (speaker0Is === "me" ? "Me" : "Counterparty")
-                : (speaker0Is === "me" ? "Counterparty" : "Me");
-              const isMe = mapped === "Me";
+              const isMe = toSpeaker(seg.speakerId) === "us";
+              const mapped = labelOf(seg);
               
               return (
                 <div key={seg.id} className={`flex flex-col ${isMe ? "items-end" : "items-start"}`}>
@@ -594,7 +654,7 @@ export function LiveMonitorPanel() {
             </div>
           </div>
 
-          <DealSheet terms={dealSheet} concessions={concessions} />
+          <DealSheet terms={dealSheet} concessions={concessions} nameOfVoice={nameOfVoice} />
 
           {/* Commitment Log */}
           <div className="h-1/4 min-h-[120px] border border-emerald-900/30 rounded-xl bg-emerald-950/10 flex flex-col overflow-hidden">
@@ -611,7 +671,7 @@ export function LiveMonitorPanel() {
                           <input type="checkbox" checked={c.confirmed} onChange={() => toggleCommitment(c.id)} className="accent-emerald-500" />
                         </td>
                         <td className="py-2 px-2 text-emerald-200">
-                          <span className="text-emerald-500 font-bold mr-2 uppercase text-[10px]">{c.speaker === "us" ? "We said:" : "They said:"}</span>
+                          <span className="text-emerald-500 font-bold mr-2 uppercase text-[10px]">{c.speaker === "us" ? "We said:" : `${nameOfVoice(c.speakerVoice) ?? "They"} said:`}</span>
                           <span className={c.confirmed ? "line-through opacity-50" : ""}>{c.text}</span>
                           {c.quoteVerified === false && (
                             <span className="ml-2 text-[10px] uppercase text-amber-500" title="The coach's wording couldn't be matched to the transcript. Check it before relying on it.">check wording</span>

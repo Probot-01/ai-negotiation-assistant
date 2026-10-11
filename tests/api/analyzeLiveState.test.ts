@@ -244,3 +244,77 @@ describe("clearLiveSession", () => {
     expect(res.status).toBe(409);
   });
 });
+
+describe("named speakers on their side", () => {
+  const people = { "1": "Priya, CFO", "2": "Raj, Procurement" };
+  const segments = [
+    { speaker: "them", text: "We can't go above 18 lakh this year.", voice: "1" },
+    { speaker: "them", text: "I'll send the vendor form by Monday.", voice: "2" },
+  ];
+
+  it("labels their lines with the names the user gave and asks the coach to use them", async () => {
+    await analyze({ meetingId: newMeetingId(), segments, isFirstCall: true, context, speakerNames: people });
+    const prompt = llm.generateJson.mock.calls[0][0].prompt as string;
+    expect(prompt).toContain("THEM (Priya, CFO): We can't go above 18 lakh this year.");
+    expect(prompt).toContain("THEM (Raj, Procurement): I'll send the vendor form by Monday.");
+    expect(prompt).toContain("PEOPLE ON THEIR SIDE: Priya, CFO; Raj, Procurement");
+  });
+
+  it("applies a name given later to lines already said", async () => {
+    const id = newMeetingId();
+    await analyze({ meetingId: id, segments, isFirstCall: true, context });
+    expect(llm.generateJson.mock.calls[0][0].prompt).toContain("THEM: We can't go above 18 lakh");
+    later();
+    await analyze({ meetingId: id, segments: [{ speaker: "us", text: "Understood." }], speakerNames: { "1": "Priya, CFO" } });
+    expect(llm.generateJson.mock.calls[1][0].prompt).toContain("THEM (Priya, CFO): We can't go above 18 lakh");
+  });
+
+  it("tags commitments and concessions with the voice that said them", async () => {
+    llm.generateJson.mockResolvedValueOnce(analysis({
+      insights: [insight({
+        type: "commitment",
+        tier: "interrupt",
+        text: "Raj will send the vendor form by Monday",
+        speaker: "them",
+        sourceQuote: "I'll send the vendor form by Monday",
+      })],
+      concessions: [{ side: "them", term: "Price", from: "", to: "18 lakh", inReturn: "", quote: "We can't go above 18 lakh this year" }],
+    }));
+    const res = await analyze({ meetingId: newMeetingId(), segments, isFirstCall: true, context, speakerNames: people });
+    expect(res.body.commitments[0]).toMatchObject({ speaker: "them", speakerVoice: "2", quoteVerified: true });
+    expect(res.body.concessions[0]).toMatchObject({ side: "them", voice: "1" });
+  });
+
+  it("keeps who stated their position only when it is a name the user gave", async () => {
+    const term = { category: "price", ourPosition: "", status: "open" };
+    llm.generateJson.mockResolvedValueOnce(analysis({
+      dealSheet: [
+        { ...term, term: "Price", theirPosition: "18 lakh", theirSpeaker: "Priya" },
+        { ...term, term: "Timeline", theirPosition: "Q3", theirSpeaker: "Someone invented" },
+      ],
+    }));
+    const res = await analyze({ meetingId: newMeetingId(), segments, isFirstCall: true, context, speakerNames: people });
+    expect(res.body.dealSheet.find((t: { term: string }) => t.term === "Price").theirSpeaker).toBe("Priya, CFO");
+    expect(res.body.dealSheet.find((t: { term: string }) => t.term === "Timeline").theirSpeaker).toBeUndefined();
+  });
+
+  it("rejects an oversized speaker list", async () => {
+    const many = Object.fromEntries(Array.from({ length: 21 }, (_, i) => [String(i), `Person ${i}`]));
+    const res = await analyze({ meetingId: newMeetingId(), segments, isFirstCall: true, context, speakerNames: many });
+    expect(res.status).toBe(400);
+  });
+});
+
+describe("state version", () => {
+  it("goes up when an analysis or the walk-away check changes the live state, so late snapshots can be ignored", async () => {
+    const id = newMeetingId();
+    const first = await start(id, [{ speaker: "them", text: "Hello." }]);
+    const v1 = first.body.version as number;
+    expect(typeof v1).toBe("number");
+    const idle = await send(id, []);
+    expect(idle.body.version).toBe(v1);
+    const tripped = await send(id, [{ speaker: "them", text: "Best we can do is $30k per year." }]);
+    expect(tripped.body.walkAway.level).toBe("crossed");
+    expect(tripped.body.version).toBeGreaterThan(v1);
+  });
+});

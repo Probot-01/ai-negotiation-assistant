@@ -37,4 +37,6 @@ export interface Commitment {
    * from it). False means the coach's wording could not be matched; check it before relying on it.
    */
   quoteVerified?: boolean;
+  /** Voice on their side the quote came from, so the screen can show that person's name. */
+  speakerVoice?: string;
 }

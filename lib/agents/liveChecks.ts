@@ -8,6 +8,8 @@
 export interface SpokenTurn {
   speaker: "us" | "them";
   text: string;
+  /** Which voice on their side, when several people speak for them. */
+  voice?: string;
 }
 
 const tokens = (s: string): string[] =>
@@ -27,8 +29,8 @@ function speakerRuns(turns: SpokenTurn[]): SpokenTurn[] {
   const runs: SpokenTurn[] = [];
   for (const t of turns) {
     const last = runs[runs.length - 1];
-    if (last && last.speaker === t.speaker) last.text += " " + t.text;
-    else runs.push({ speaker: t.speaker, text: t.text });
+    if (last && last.speaker === t.speaker && last.voice === t.voice) last.text += " " + t.text;
+    else runs.push({ speaker: t.speaker, text: t.text, ...(t.voice !== undefined ? { voice: t.voice } : {}) });
   }
   return runs;
 }

@@ -46,9 +46,10 @@ const INSIGHTS_SCHEMA = {
           category: { type: "string", enum: ["price", "timeline", "scope", "payment", "legal", "other"] },
           ourPosition: { type: "string", description: "Our latest stated position, with numbers. Empty string if not stated." },
           theirPosition: { type: "string", description: "Their latest stated position, with numbers. Empty string if not stated." },
+          theirSpeaker: { type: "string", description: "Name of the person on their side who stated their position, exactly as labeled in the transcript. Empty string if unnamed or not stated." },
           status: { type: "string", enum: ["open", "converging", "agreed", "stalled"] }
         },
-        required: ["term", "category", "ourPosition", "theirPosition", "status"],
+        required: ["term", "category", "ourPosition", "theirPosition", "theirSpeaker", "status"],
         additionalProperties: false
       }
     },
@@ -133,8 +134,13 @@ export class MonitorAgent {
     ]);
 
     const recentTurnsFormatted = conversationState.recentTurns
-      .map(t => `${t.speaker.toUpperCase()}: ${t.text}`)
+      .map(t => conversationState.formatTurn(t))
       .join('\n');
+
+    const people = Array.from(new Set(Object.values(conversationState.speakerNames)));
+    const peopleBlock = people.length
+      ? `\nPEOPLE ON THEIR SIDE: ${people.join("; ")}. Their lines are labeled with the speaker's name. When a tip is about something one of them said or wants, name that person (e.g. "Ask Priya..."), and keep in mind their role.\n`
+      : "";
 
     const ragFormatted = ragChunks
       .map((c, i) => `[Fact ${i+1}] ${c.text}`)
@@ -146,7 +152,7 @@ export class MonitorAgent {
 
     const previousSheet = ctx.dealSheet.length
       ? ctx.dealSheet
-          .map(t => `- ${t.term} [${t.category}, ${t.status}] us: ${t.ourPosition || "(not stated)"} | them: ${t.theirPosition || "(not stated)"}`)
+          .map(t => `- ${t.term} [${t.category}, ${t.status}] us: ${t.ourPosition || "(not stated)"} | them: ${t.theirPosition || "(not stated)"}${t.theirSpeaker ? ` (said by ${t.theirSpeaker})` : ""}`)
           .join('\n')
       : "Empty so far.";
     const previousWalkAway = ctx.walkAway
@@ -171,7 +177,7 @@ ${conversationState.compressedSummary || "Nothing earlier."}
 
 LIVE CONVERSATION (most recent):
 ${recentTurnsFormatted || "None yet."}
-
+${peopleBlock}
 RELEVANT BACKGROUND (from research):
 ${ragFormatted || "No relevant background found."}
 
@@ -266,6 +272,7 @@ Keep the previous level unless the conversation gives a reason to change it. Fil
           timestamp: now,
           confirmed: false,
           quoteVerified: Boolean(match),
+          ...(match?.voice !== undefined ? { speakerVoice: match.voice } : {}),
         });
       }
       insights.push(insight);
@@ -288,10 +295,18 @@ Keep the previous level unless the conversation gives a reason to change it. Fil
         to: raw.to.trim(),
         inReturn: raw.inReturn?.trim() ?? "",
         ...(match ? { quote: raw.quote.trim() } : {}),
+        ...(match?.voice !== undefined ? { voice: match.voice } : {}),
         timestamp: now,
       });
     }
 
-    return { insights, dealSheet: result.dealSheet ?? [], walkAway: result.walkAway, newConcessions };
+    // Only keep a speaker name the user actually gave; the model may otherwise invent one.
+    const dealSheet = (result.dealSheet ?? []).map(({ theirSpeaker, ...term }) => {
+      const said = theirSpeaker?.trim().toLowerCase();
+      const person = said ? people.find(p => p.toLowerCase() === said || p.toLowerCase().startsWith(`${said},`)) : undefined;
+      return person ? { ...term, theirSpeaker: person } : term;
+    });
+
+    return { insights, dealSheet, walkAway: result.walkAway, newConcessions };
   }
 }

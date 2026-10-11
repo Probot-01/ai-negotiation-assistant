@@ -16,7 +16,8 @@ export type CaptureStatus = 'idle' | 'requesting' | 'active' | 'reconnecting' | 
 export interface AudioCaptureOptions {
   /** Fetches a fresh short-lived Deepgram key. Called again on every reconnect. */
   getDeepgramKey: () => Promise<string>
-  onTranscript: (text: string, speakerNum: number, isFinal: boolean) => void
+  /** voice: the diarized voice within the channel, which tells apart several people on their side. */
+  onTranscript: (text: string, speakerNum: number, isFinal: boolean, voice: number) => void
   onError: (error: string) => void
   onStatusChange: (status: CaptureStatus) => void
   onModeChange?: (mode: CaptureMode) => void
@@ -127,11 +128,11 @@ export class AudioCapture {
             if (result.channel === 1) echo.addRemote(result.text, now)
             else if (echo.isEcho(result.text, now)) {
               // Their words leaking into your mic: clear the interim line, don't add a duplicate.
-              options.onTranscript('', speakerNum, true)
+              options.onTranscript('', speakerNum, true, result.speaker)
               return
             }
           }
-          options.onTranscript(result.text, speakerNum, result.isFinal)
+          options.onTranscript(result.text, speakerNum, result.isFinal, result.speaker)
         },
         onUtteranceEnd: () => options.onPause?.(),
         onStateChange: (state) => {

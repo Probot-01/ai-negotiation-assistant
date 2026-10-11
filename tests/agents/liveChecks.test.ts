@@ -42,3 +42,16 @@ describe("normalizeText", () => {
     expect(normalizeText("It's $2.5M, final.")).toBe("its $2.5m final");
   });
 });
+
+describe("findQuoteSpeaker with several people on their side", () => {
+  it("returns the voice that said the quote, without merging different voices", () => {
+    const turns = [
+      { speaker: "them" as const, text: "We could stretch the timeline.", voice: "1" },
+      { speaker: "them" as const, text: "But the price stays at 18 lakh.", voice: "2" },
+    ];
+    expect(findQuoteSpeaker(turns, "the price stays at 18 lakh")?.voice).toBe("2");
+    expect(findQuoteSpeaker(turns, "We could stretch the timeline")?.voice).toBe("1");
+    // A quote spanning two different people is not attributed to either.
+    expect(findQuoteSpeaker(turns, "stretch the timeline but the price stays")).toBeNull();
+  });
+});

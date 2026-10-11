@@ -5,24 +5,35 @@ export interface Turn {
   speaker: 'us' | 'them';
   text: string;
   timestamp: number;
+  /** Which voice on their side said it (several people can speak for them). */
+  voice?: string;
 }
 
 export class ConversationState {
   public recentTurns: Turn[] = [];
   public compressedSummary: string = "";
   public commitments: Commitment[] = [];
+  /** Names the user gave to voices on their side, e.g. { "2": "Priya (CFO)" }. */
+  public speakerNames: Record<string, string> = {};
 
   private readonly MAX_WORDS_BEFORE_COMPRESSION = 750;
 
   /**
    * Appends a new transcript segment to the recent turns.
    */
-  addTranscriptSegment(speaker: 'us' | 'them', text: string): void {
+  addTranscriptSegment(speaker: 'us' | 'them', text: string, voice?: string): void {
     this.recentTurns.push({
       speaker,
       text,
-      timestamp: Date.now()
+      timestamp: Date.now(),
+      ...(voice !== undefined ? { voice } : {}),
     });
+  }
+
+  /** "US: ..." or "THEM: ...", with the person's name when the user gave one: "THEM (Priya, CFO): ...". */
+  formatTurn(turn: Pick<Turn, 'speaker' | 'text' | 'voice'>): string {
+    const name = turn.speaker === 'them' && turn.voice !== undefined ? this.speakerNames[turn.voice] : undefined;
+    return `${turn.speaker.toUpperCase()}${name ? ` (${name})` : ''}: ${turn.text}`;
   }
 
   private countWords(turns: Turn[]): number {
@@ -43,7 +54,7 @@ export class ConversationState {
     if (turnsToCompressCount === 0) return;
 
     const turnsToCompress = this.recentTurns.slice(0, turnsToCompressCount);
-    const oldSegment = turnsToCompress.map(t => `${t.speaker.toUpperCase()}: ${t.text}`).join('\n');
+    const oldSegment = turnsToCompress.map(t => this.formatTurn(t)).join('\n');
 
     const prompt = `Compress this conversation segment into a dense summary. PRESERVE: specific commitments made, numbers/figures mentioned, deadlines, overall direction. Discard small talk and repetition. 
     
@@ -77,7 +88,7 @@ Return updated combined summary.`;
    * ready for prompt injection into the Live Monitor Agent.
    */
   getFullContext(): string {
-    const recentFormatted = this.recentTurns.map(t => `${t.speaker.toUpperCase()}: ${t.text}`).join('\n');
+    const recentFormatted = this.recentTurns.map(t => this.formatTurn(t)).join('\n');
     return `[COMPRESSED HISTORY SUMMARY]
 ${this.compressedSummary || "No previous history."}
 

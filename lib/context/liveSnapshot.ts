@@ -6,16 +6,20 @@
 import type { LiveInsight } from "@/types/insight";
 import type { Commitment } from "@/types/commitment";
 import type { Concession, DealTerm, WalkAwayStatus } from "@/types/agents";
+import type { SpeakerNames } from "./speakers";
 
 export interface TranscriptSegment {
   id: string;
   speakerId: number;
+  /** Diarized voice within the channel; tells apart several people on their side. */
+  voice?: number;
   text: string;
   isFinal: boolean;
 }
 
 export interface LiveSnapshot {
   speaker0Is: "me" | "them";
+  speakerNames: SpeakerNames;
   transcript: TranscriptSegment[];
   insights: (LiveInsight & { faded?: boolean })[];
   commitments: Commitment[];
@@ -34,6 +38,7 @@ export function loadLiveSnapshot(meetingId: string): LiveSnapshot | null {
     if (!Array.isArray(snap.transcript)) return null;
     return {
       speaker0Is: snap.speaker0Is === "them" ? "them" : "me",
+      speakerNames: snap.speakerNames && typeof snap.speakerNames === "object" ? snap.speakerNames : {},
       transcript: snap.transcript,
       insights: Array.isArray(snap.insights) ? snap.insights : [],
       commitments: Array.isArray(snap.commitments) ? snap.commitments : [],

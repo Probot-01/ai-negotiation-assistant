@@ -47,7 +47,9 @@ function mergeDealSheet(previous: DealTerm[], incoming: RawDealTerm[], now: stri
       prev.ourPosition !== raw.ourPosition ||
       prev.theirPosition !== raw.theirPosition ||
       prev.status !== raw.status;
-    byKey.set(key, { ...raw, updatedAt: changed ? now : prev.updatedAt });
+    // Keep who said their position while it stands, even if the model leaves the name out this time.
+    const theirSpeaker = raw.theirSpeaker ?? (prev && prev.theirPosition === raw.theirPosition ? prev.theirSpeaker : undefined);
+    byKey.set(key, { ...raw, ...(theirSpeaker ? { theirSpeaker } : {}), updatedAt: changed ? now : prev.updatedAt });
   }
   return Array.from(byKey.values());
 }
@@ -103,6 +105,7 @@ function snapshot(state: LiveSession) {
     dealSheet: state.dealSheet,
     walkAway: state.walkAway,
     concessions: state.concessions,
+    version: state.version,
   };
 }
 
@@ -137,6 +140,7 @@ async function runAnalysis(meetingId: string, state: LiveSession) {
     state.walkAway = mergeWalkAway(state.walkAway, result.walkAway, analyzedAt);
     state.concessions = [...state.concessions, ...result.newConcessions];
     state.recentInsights = [...state.recentInsights, ...result.insights.map(i => i.text)].slice(-RECENT_INSIGHTS_KEPT);
+    state.version++;
     return result.insights;
   } catch (error) {
     // Leave the batch pending so the next analysis retries it.
@@ -185,7 +189,7 @@ export async function POST(req: NextRequest) {
       return json({ error: "Invalid request", details: parsed.error.flatten() }, 400);
     }
 
-    const { meetingId, segments, isFirstCall, context } = parsed.data;
+    const { meetingId, segments, isFirstCall, context, speakerNames } = parsed.data;
     const now = Date.now();
     evictIdleSessions(now);
 
@@ -202,7 +206,7 @@ export async function POST(req: NextRequest) {
       const resume = isFirstCall ? undefined : context.resume;
       const walkAwayCondition = typeof context.setup.walkAwayCondition === "string" ? context.setup.walkAwayCondition : "";
       const conversationState = new ConversationState();
-      for (const turn of resume?.turns ?? []) conversationState.addTranscriptSegment(turn.speaker, turn.text);
+      for (const turn of resume?.turns ?? []) conversationState.addTranscriptSegment(turn.speaker, turn.text, turn.voice);
       conversationState.commitments = resume?.commitments ?? [];
       const previous = sessionStore.get(meetingId);
       if (previous?.analysisTimer) clearTimeout(previous.analysisTimer);
@@ -223,22 +227,28 @@ export async function POST(req: NextRequest) {
         feedback: readInsightFeedback(meetingId).map(f => ({ text: f.text, vote: f.vote })),
         analysisTimer: null,
         undeliveredInsights: [],
+        // Continues from previous so a restarted session never looks older to the browser.
+        version: (previous?.version ?? 0) + 1,
       });
     }
 
     const state = sessionStore.get(meetingId)!;
     state.lastSeenAt = now;
+    if (speakerNames) state.conversationState.speakerNames = speakerNames;
 
     // Every segment is stored, whether or not an analysis runs on this call.
     for (const seg of segments) {
-      state.conversationState.addTranscriptSegment(seg.speaker, seg.text);
+      state.conversationState.addTranscriptSegment(seg.speaker, seg.text, seg.voice);
     }
     state.pendingSegments += segments.length;
 
     if (state.walkAwayLimit) {
       const stamp = new Date(now).toISOString();
       for (const seg of segments) {
-        if (seg.speaker === "them") state.walkAway = applyTripwire(state.walkAway, state.walkAwayLimit, seg.text, stamp);
+        if (seg.speaker !== "them") continue;
+        const before = state.walkAway;
+        state.walkAway = applyTripwire(state.walkAway, state.walkAwayLimit, seg.text, stamp);
+        if (state.walkAway !== before) state.version++;
       }
     }
 
