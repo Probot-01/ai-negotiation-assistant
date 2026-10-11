@@ -9,6 +9,8 @@ import { DeleteMeetingDataButton } from "@/components/privacy/DeleteMeetingDataB
 import { CoachingScoreCard } from "./CoachingScoreCard";
 import { FinalTerms } from "./FinalTerms";
 import { buildActionItemsIcs, type DatedItem } from "@/lib/recap/ics";
+import Link from "next/link";
+import type { FollowUp } from "@/types/followup";
 
 export default function RecapPage() {
   const { meetingId, setup, fullTranscript, strategy, commitments, dealOutcome, clearMeetingData } = useMeeting();
@@ -27,6 +29,8 @@ export default function RecapPage() {
   const [allowTraining, setAllowTraining] = useState(false);
 
   const [copied, setCopied] = useState(false);
+  // The action items as saved for tracking; ticking one here ticks it on the Follow-ups page.
+  const [followUps, setFollowUps] = useState<FollowUp[]>([]);
 
 
 
@@ -62,6 +66,7 @@ export default function RecapPage() {
 
       const data = await res.json();
       setRecap(data);
+      setFollowUps(Array.isArray(data.followUps) ? data.followUps : []);
     } catch (err) {
       console.error(err);
       const errorMsg = err instanceof Error ? err.message : "An error occurred while generating the recap.";
@@ -149,6 +154,19 @@ ${recap.nextSteps.map(s => `- ${s}`).join("\n")}
     a.download = `follow-ups_${new Date().toISOString().split("T")[0]}.ics`;
     a.click();
     URL.revokeObjectURL(url);
+  };
+
+  const followUpFor = (task: string) => followUps.find(f => f.task === task.trim());
+
+  const toggleFollowUp = async (item: FollowUp) => {
+    const status = item.status === "done" ? "open" : "done";
+    setFollowUps(prev => prev.map(f => (f.id === item.id ? { ...f, status } : f)));
+    const res = await fetch("/api/followups", {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ meetingId: item.meetingId, id: item.id, status }),
+    }).catch(() => null);
+    if (!res?.ok) setFollowUps(prev => prev.map(f => (f.id === item.id ? item : f)));
   };
 
   const handleOutcomeSubmit = async (e: React.FormEvent) => {
@@ -304,34 +322,59 @@ ${recap.nextSteps.map(s => `- ${s}`).join("\n")}
               <div className="border border-neutral-800 bg-neutral-900/50 rounded-xl p-5 shadow-lg">
                 <div className="flex flex-wrap items-center justify-between gap-2 mb-4">
                   <h3 className="text-neutral-300 font-bold uppercase tracking-wide text-sm">Action Items</h3>
-                  {datedItems.length > 0 && (
-                    <button
-                      type="button"
-                      onClick={handleCalendarDownload}
-                      className="text-xs px-3 py-1 rounded bg-neutral-800 text-neutral-200 hover:bg-neutral-700"
-                    >
-                      Add {datedItems.length} to calendar
-                    </button>
-                  )}
+                  <div className="flex flex-wrap items-center gap-2">
+                    {followUps.length > 0 && (
+                      <Link href="/followups" className="text-xs px-3 py-1 rounded bg-neutral-800 text-neutral-200 hover:bg-neutral-700">
+                        Track in Follow-ups
+                      </Link>
+                    )}
+                    {datedItems.length > 0 && (
+                      <button
+                        type="button"
+                        onClick={handleCalendarDownload}
+                        className="text-xs px-3 py-1 rounded bg-neutral-800 text-neutral-200 hover:bg-neutral-700"
+                      >
+                        Add {datedItems.length} to calendar
+                      </button>
+                    )}
+                  </div>
                 </div>
                 {recap.actionItems.length > 0 ? (
                   <div className="overflow-x-auto">
                     <table className="w-full text-sm text-left">
                       <thead>
                         <tr className="text-neutral-500 border-b border-neutral-800">
+                          {followUps.length > 0 && <th className="pb-2 pr-2 font-medium"><span className="sr-only">Done</span></th>}
                           <th className="pb-2 font-medium">Task</th>
                           <th className="pb-2 font-medium">Owner</th>
                           <th className="pb-2 font-medium">Deadline</th>
                         </tr>
                       </thead>
                       <tbody>
-                        {recap.actionItems.map((ai, i) => (
+                        {recap.actionItems.map((ai, i) => {
+                          const tracked = followUpFor(ai.task);
+                          const done = tracked?.status === "done";
+                          return (
                           <tr key={i} className="border-b border-neutral-800/50 last:border-0">
-                            <td className="py-3 pr-4 text-neutral-200">{ai.task}</td>
+                            {followUps.length > 0 && (
+                              <td className="py-3 pr-2 align-top">
+                                {tracked && (
+                                  <input
+                                    type="checkbox"
+                                    checked={done}
+                                    onChange={() => toggleFollowUp(tracked)}
+                                    aria-label={`Done: ${ai.task}`}
+                                    className="mt-0.5 h-4 w-4 accent-indigo-500"
+                                  />
+                                )}
+                              </td>
+                            )}
+                            <td className={`py-3 pr-4 ${done ? "text-neutral-500 line-through" : "text-neutral-200"}`}>{ai.task}</td>
                             <td className="py-3 pr-4 text-indigo-300">{ai.owner}</td>
                             <td className="py-3 text-neutral-400">{ai.deadline || "TBD"}</td>
                           </tr>
-                        ))}
+                          );
+                        })}
                       </tbody>
                     </table>
                   </div>

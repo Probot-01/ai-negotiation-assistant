@@ -22,6 +22,7 @@ export default function SiteHeader() {
           { href: "/rehearsal", label: "Rehearse" },
         ]
       : []),
+    { href: "/followups", label: "Follow-ups" },
     { href: "/privacy", label: "Privacy" },
   ];
 

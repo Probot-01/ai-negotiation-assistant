@@ -6,6 +6,8 @@ const rag = vi.hoisted(() => ({ ingestDocument: vi.fn() }));
 vi.mock("@/lib/agents/RecapAgent", () => ({ RecapAgent: class { run = agent.run; } }));
 vi.mock("@/lib/rag/retrieve", () => ({ ingestDocument: rag.ingestDocument }));
 vi.mock("@/lib/llm", () => ({ isRateLimitError: () => false }));
+const store = vi.hoisted(() => ({ saveFollowUpsFromRecap: vi.fn() }));
+vi.mock("@/lib/followups/store", () => ({ saveFollowUpsFromRecap: store.saveFollowUpsFromRecap }));
 
 import { POST } from "@/app/api/recap/route";
 
@@ -24,6 +26,7 @@ const call = (body: unknown) =>
 beforeEach(() => {
   agent.run.mockReset().mockResolvedValue({ outcome: "o", whatWorked: "", whatToImprove: "", actionItems: [] });
   rag.ingestDocument.mockReset().mockResolvedValue(undefined);
+  store.saveFollowUpsFromRecap.mockReset().mockReturnValue([]);
   vi.spyOn(console, "error").mockImplementation(() => {});
 });
 
@@ -81,5 +84,27 @@ describe("POST /api/recap with the live deal", () => {
     expect((await call(valid)).status).toBe(200);
     expect(agent.run.mock.calls[0][5]).toEqual({ dealSheet: [], concessions: [], people: [] });
     expect((await call({ ...valid, dealSheet: [{ term: "Price", status: "done" }] })).status).toBe(400);
+  });
+});
+
+describe("POST /api/recap follow-ups", () => {
+  const actionItems = [{ task: "Send the revised quote", owner: "Acme", side: "them", dueDate: "2026-10-14" }];
+
+  it("saves the action items for tracking and returns them with ids", async () => {
+    agent.run.mockResolvedValue({ outcome: "o", whatWorked: "", whatToImprove: "", actionItems });
+    store.saveFollowUpsFromRecap.mockReturnValue([{ id: "f1", task: "Send the revised quote" }]);
+    const res = await call(valid);
+    expect(res.status).toBe(200);
+    expect(store.saveFollowUpsFromRecap).toHaveBeenCalledWith("m-1", "Renewal with Acme", actionItems);
+    expect((await res.json()).followUps).toEqual([{ id: "f1", task: "Send the revised quote" }]);
+  });
+
+  it("still returns the recap when saving them fails", async () => {
+    store.saveFollowUpsFromRecap.mockImplementation(() => {
+      throw new Error("disk full");
+    });
+    const res = await call(valid);
+    expect(res.status).toBe(200);
+    expect((await res.json()).outcome).toBe("o");
   });
 });

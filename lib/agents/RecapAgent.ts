@@ -33,10 +33,11 @@ const RECAP_SCHEMA = {
         properties: {
           task: { type: "string" },
           owner: { type: "string" },
+          side: { type: "string", enum: ["us", "them"], description: "us if our side owes this, them if the other side does." },
           deadline: { type: "string" },
           dueDate: { type: "string", description: "The deadline as YYYY-MM-DD, worked out from the meeting date. Empty string if there is no clear date." }
         },
-        required: ["task", "owner", "dueDate"],
+        required: ["task", "owner", "side", "dueDate"],
         additionalProperties: false
       }
     },
@@ -188,7 +189,8 @@ export function normalizeRecap(raw: Partial<MeetingRecap>): MeetingRecap {
     commitmentsThem: asArray(raw.commitmentsThem),
     actionItems: asArray<MeetingRecap["actionItems"][number]>(raw.actionItems).map((a) => {
       const dueDate = /^\d{4}-\d{2}-\d{2}$/.test(asString(a.dueDate)) ? a.dueDate : undefined;
-      return { task: asString(a.task), owner: asString(a.owner), ...(a.deadline ? { deadline: a.deadline } : {}), ...(dueDate ? { dueDate } : {}) };
+      const side = a.side === "us" || a.side === "them" ? a.side : undefined;
+      return { task: asString(a.task), owner: asString(a.owner), ...(side ? { side } : {}), ...(a.deadline ? { deadline: a.deadline } : {}), ...(dueDate ? { dueDate } : {}) };
     }),
     keyMoments: asArray<string>(raw.keyMoments),
     whatWorked: asString(raw.whatWorked),

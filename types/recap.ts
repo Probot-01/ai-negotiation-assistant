@@ -10,6 +10,7 @@
 
 import { z } from "zod";
 import type { Commitment } from "./commitment";
+import type { FollowUp } from "./followup";
 
 // ─── Sub-type: Action Item ────────────────────────────────────────────────────
 
@@ -18,6 +19,8 @@ export interface ActionItem {
   task: string;
   /** Who is responsible — specific name or "us" / "them" */
   owner: string;
+  /** Which side owes it. Missing on recaps made before this existed. */
+  side?: "us" | "them";
   /**
    * Target completion date in plain English or ISO format.
    * Optional — not all action items have explicit deadlines.
@@ -108,6 +111,9 @@ export interface MeetingRecap {
 
   /** How the meeting went against the plan. Missing on recaps made before this existed. */
   coachingScore?: CoachingScore;
+
+  /** The action items as saved for tracking, with ids for ticking them off. Added by /api/recap. */
+  followUps?: FollowUp[];
 }
 
 // ─── Zod Schema (LLM output enforcement) ─────────────────────────────────────
@@ -115,6 +121,7 @@ export interface MeetingRecap {
 const ActionItemSchema = z.object({
   task: z.string().min(5, "Action item must describe a specific task"),
   owner: z.string().min(1, "Action item must have an owner"),
+  side: z.enum(["us", "them"]).optional(),
   deadline: z.string().optional(),
   dueDate: z.string().optional(),
 });

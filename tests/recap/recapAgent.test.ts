@@ -18,8 +18,8 @@ const fullRecap = {
   commitmentsUs: [],
   commitmentsThem: [],
   actionItems: [
-    { task: "Send revised proposal", owner: "us", deadline: "Friday", dueDate: "2026-10-16" },
-    { task: "Check budget", owner: "them", dueDate: "" },
+    { task: "Send revised proposal", owner: "us", side: "us", deadline: "Friday", dueDate: "2026-10-16" },
+    { task: "Check budget", owner: "them", side: "sideways", dueDate: "" },
   ],
   keyMoments: ["They revealed the Friday budget close"],
   whatWorked: "Holding at 50k as the brief recommended kept the anchor high.",
@@ -70,6 +70,12 @@ describe("RecapAgent", () => {
     const recap = await new RecapAgent().run({} as MeetingSetup, transcript, {} as StrategyBrief, []);
     expect(recap.actionItems[0].dueDate).toBe("2026-10-16");
     expect(recap.actionItems[1]).not.toHaveProperty("dueDate");
+  });
+
+  it("keeps which side owes each action item, dropping anything but us or them", async () => {
+    const recap = await new RecapAgent().run({} as MeetingSetup, transcript, {} as StrategyBrief, []);
+    expect(recap.actionItems[0].side).toBe("us");
+    expect(recap.actionItems[1]).not.toHaveProperty("side");
   });
 });
 

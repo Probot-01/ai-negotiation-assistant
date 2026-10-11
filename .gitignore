@@ -44,6 +44,7 @@ data/graphs/*.json
 data/outcomes/*.json
 data/consent/*.json
 data/activity/*.json
+data/followups/*.json
 
 # scratch and test files
 scratch/

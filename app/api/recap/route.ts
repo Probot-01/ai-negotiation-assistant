@@ -8,6 +8,7 @@ import type { StrategyBrief } from "@/types/strategy";
 import type { Commitment } from "@/types/commitment";
 import { isValidMeetingId } from "@/lib/security/meetingId";
 import { UsageCapError, withMeeting } from "@/lib/observability/usage";
+import { saveFollowUpsFromRecap } from "@/lib/followups/store";
 import { z } from "zod";
 import { ConcessionSchema, DealTermSchema, PersonReadSchema, type DealOutcome } from "@/types/agents";
 
@@ -87,6 +88,14 @@ ${fullTranscript}
       }));
     } catch (dbErr) {
       console.error("[/api/recap] Failed to ingest recap into ChromaDB (non-fatal):", dbErr);
+    }
+
+    // Saved so they can be ticked off and chased after the meeting (the Follow-ups page).
+    try {
+      const meetingName = [setup.meetingTopic, setup.counterpartyCompany].filter(Boolean).join(" with ") || "Meeting";
+      recap.followUps = saveFollowUpsFromRecap(meetingId, meetingName, recap.actionItems);
+    } catch (saveErr) {
+      console.error("[/api/recap] Failed to save follow-ups (non-fatal):", saveErr);
     }
 
     return NextResponse.json(recap);

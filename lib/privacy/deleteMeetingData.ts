@@ -5,7 +5,7 @@ import { clearLiveSession } from "@/lib/agents/liveSessionStore";
 import { deleteMeetingUsage } from "@/lib/observability/usage";
 
 /** Every folder under data/ that holds one <meetingId>.json per meeting. */
-export const MEETING_DATA_SUBDIRS = ["graphs", "outcomes", "consent", "feedback", "activity", "usage"] as const;
+export const MEETING_DATA_SUBDIRS = ["graphs", "outcomes", "consent", "feedback", "activity", "usage", "followups"] as const;
 
 const CHROMA_ATTEMPTS = 3;
 const CHROMA_RETRY_DELAY_MS = 500;
