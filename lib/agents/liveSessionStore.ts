@@ -8,7 +8,7 @@
  */
 import type { ConversationState } from "@/lib/agents/conversationState";
 import type { buildCachedSystemPrompt } from "@/lib/agents/cachedContext";
-import type { Concession, DealTerm, WalkAwayStatus } from "@/types/agents";
+import type { Concession, DealTerm, PersonRead, WalkAwayStatus } from "@/types/agents";
 import type { LiveInsight } from "@/types/insight";
 import type { WalkAwayLimit } from "@/lib/agents/walkAwayTripwire";
 
@@ -26,6 +26,8 @@ export interface LiveSession {
   dealSheet: DealTerm[];
   walkAway: WalkAwayStatus | null;
   concessions: Concession[];
+  /** The coach's latest read of each named person on their side. */
+  people: PersonRead[];
   /** Texts of insights already returned, so the coach doesn't repeat itself. */
   recentInsights: string[];
   /** The user's thumbs up/down on tips so far, so the coach can adjust. */

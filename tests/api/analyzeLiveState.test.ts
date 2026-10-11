@@ -298,6 +298,53 @@ describe("named speakers on their side", () => {
     expect(res.body.dealSheet.find((t: { term: string }) => t.term === "Timeline").theirSpeaker).toBeUndefined();
   });
 
+  it("gives the coach each person's part in the deal", async () => {
+    await analyze({
+      meetingId: newMeetingId(), segments, isFirstCall: true, context,
+      speakerNames: people, speakerRoles: { "1": "decision maker", "2": "blocker" },
+    });
+    const prompt = llm.generateJson.mock.calls[0][0].prompt as string;
+    expect(prompt).toContain("PEOPLE ON THEIR SIDE: Priya, CFO [decision maker]; Raj, Procurement [blocker]");
+  });
+
+  it("rejects a deal role that isn't one of the four", async () => {
+    const res = await analyze({
+      meetingId: newMeetingId(), segments, isFirstCall: true, context,
+      speakerNames: people, speakerRoles: { "1": "boss" },
+    });
+    expect(res.status).toBe(400);
+  });
+
+  it("keeps a read of each named person, drops invented people and keeps the time while the stance holds", async () => {
+    const id = newMeetingId();
+    llm.generateJson.mockResolvedValueOnce(analysis({
+      people: [
+        { name: "Priya", stance: "resistant", caresAbout: "staying under budget" },
+        { name: "Someone invented", stance: "supportive", caresAbout: "x" },
+      ],
+    }));
+    const first = await analyze({ meetingId: id, segments, isFirstCall: true, context, speakerNames: people, speakerRoles: { "1": "decision maker" } });
+    expect(first.body.people).toEqual([
+      { name: "Priya, CFO", dealRole: "decision maker", stance: "resistant", caresAbout: "staying under budget", updatedAt: "2026-10-10T12:00:00.000Z" },
+    ]);
+
+    later();
+    llm.generateJson.mockResolvedValueOnce(analysis({
+      people: [{ name: "Priya, CFO", stance: "resistant", caresAbout: "a three-year price lock" }],
+    }));
+    const second = await analyze({ meetingId: id, segments: [{ speaker: "us", text: "We can lock it." }], speakerNames: people });
+    expect(llm.generateJson.mock.calls[1][0].prompt).toContain("Priya, CFO: resistant, cares about staying under budget");
+    expect(second.body.people[0]).toMatchObject({ caresAbout: "a three-year price lock", updatedAt: "2026-10-10T12:00:00.000Z" });
+  });
+
+  it("stops showing a read once the user renames the person", async () => {
+    const id = newMeetingId();
+    llm.generateJson.mockResolvedValueOnce(analysis({ people: [{ name: "Priya, CFO", stance: "neutral", caresAbout: "" }] }));
+    await analyze({ meetingId: id, segments, isFirstCall: true, context, speakerNames: people });
+    const res = await analyze({ meetingId: id, segments: [], speakerNames: { "1": "Priya, VP Finance" } });
+    expect(res.body.people).toEqual([]);
+  });
+
   it("rejects an oversized speaker list", async () => {
     const many = Object.fromEntries(Array.from({ length: 21 }, (_, i) => [String(i), `Person ${i}`]));
     const res = await analyze({ meetingId: newMeetingId(), segments, isFirstCall: true, context, speakerNames: many });

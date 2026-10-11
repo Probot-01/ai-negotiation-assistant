@@ -6,9 +6,16 @@
 
 export type Side = "us" | "them";
 
+/** The part a person plays in the deal, as the user judges it. */
+export const DEAL_ROLES = ["decision maker", "champion", "blocker", "influencer"] as const;
+export type DealRole = (typeof DEAL_ROLES)[number];
+
 export interface SpeakerProfile {
   name: string;
+  /** Job title, e.g. "CFO". */
   role: string;
+  /** Their part in the deal; missing or empty when the user hasn't said. */
+  dealRole?: DealRole | "";
 }
 
 /** Names the user gave, keyed by voice key. */
@@ -78,6 +85,16 @@ export function namesForCoach(names: SpeakerNames): Record<string, string> {
   for (const [key, profile] of Object.entries(names)) {
     const label = plainProfile(profile);
     if (label) out[key] = label.slice(0, 120);
+  }
+  return out;
+}
+
+/** The deal roles the user set, keyed by voice, for voices that also have a name or title. */
+export function rolesForCoach(names: SpeakerNames): Record<string, DealRole> {
+  const out: Record<string, DealRole> = {};
+  for (const [key, profile] of Object.entries(names)) {
+    const role = profile.dealRole;
+    if (role && (DEAL_ROLES as readonly string[]).includes(role) && plainProfile(profile)) out[key] = role;
   }
   return out;
 }

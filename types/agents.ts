@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { DEAL_ROLES, type DealRole } from "@/lib/context/speakers";
 
 // ─── Research Agent ───────────────────────────────────────────────────────────
 
@@ -89,6 +90,17 @@ export const ConcessionSchema = z.object({
  * Live state the browser kept (it survives a page refresh). Sent with the meeting plan when the
  * server has lost its session, so a server restart doesn't wipe the deal sheet or commitments.
  */
+/** How one named person on their side seems to feel about our proposal, read live by the coach. */
+export const PersonReadSchema = z.object({
+  /** The label the user gave, e.g. "Priya, CFO". */
+  name: z.string().max(120),
+  dealRole: z.enum(DEAL_ROLES).optional(),
+  stance: z.enum(["supportive", "neutral", "resistant", "unclear"]),
+  /** A few words on what they care about most, e.g. "price certainty over 3 years". */
+  caresAbout: z.string().max(300),
+  updatedAt: z.string().max(40),
+});
+
 const LiveResumeSchema = z.object({
   turns: z.array(TranscriptSegmentSchema).max(300).default([]),
   dealSheet: z.array(DealTermSchema).max(100).default([]),
@@ -119,6 +131,7 @@ const LiveResumeSchema = z.object({
     .max(200)
     .default([]),
   insightTexts: z.array(z.string().max(1000)).max(50).default([]),
+  people: z.array(PersonReadSchema).max(20).default([]),
 });
 
 export type LiveResume = z.infer<typeof LiveResumeSchema>;
@@ -127,6 +140,8 @@ export type LiveResume = z.infer<typeof LiveResumeSchema>;
 export interface DealOutcome {
   dealSheet: DealTerm[];
   concessions: Concession[];
+  /** The named people on their side, with their part in the deal and how they ended up. */
+  people?: PersonRead[];
 }
 
 export const AnalyzeRequestSchema = z.object({
@@ -136,6 +151,11 @@ export const AnalyzeRequestSchema = z.object({
   /** Names the user gave to voices on their side ("2" -> "Priya (CFO)"). Sent on every call; the latest wins. */
   speakerNames: z
     .record(z.string().max(20), z.string().max(120))
+    .refine(m => Object.keys(m).length <= 20, "Too many speakers")
+    .optional(),
+  /** The part each named voice plays in the deal ("2" -> "decision maker"). Sent on every call; the latest wins. */
+  speakerRoles: z
+    .record(z.string().max(20), z.enum(DEAL_ROLES))
     .refine(m => Object.keys(m).length <= 20, "Too many speakers")
     .optional(),
   /** True when the client starts a fresh live session; resets the server-side conversation. */
@@ -174,6 +194,21 @@ export interface DealTerm {
   theirSpeaker?: string;
   status: "open" | "converging" | "agreed" | "stalled";
   /** ISO time the server last saw either position or the status change. */
+  updatedAt: string;
+}
+
+/** "unclear" when the coach never read the person (they barely spoke, or were named late). */
+export type Stance = "supportive" | "neutral" | "resistant" | "unclear";
+
+/** The coach's live read of one named person on their side. */
+export interface PersonRead {
+  /** The label the user gave, e.g. "Priya, CFO". */
+  name: string;
+  dealRole?: DealRole;
+  stance: Stance;
+  /** A few words on what they care about most. */
+  caresAbout: string;
+  /** ISO time the stance last changed. */
   updatedAt: string;
 }
 

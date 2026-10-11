@@ -7,7 +7,7 @@ import type { Commitment } from "@/types/commitment";
 import { useRouter } from "next/navigation";
 import { AudioCapture, type CaptureMode } from "@/lib/audio/audioCapture";
 import { useRecordingConsent } from "@/components/consent/useRecordingConsent";
-import type { Concession, DealTerm, LiveResume, WalkAwayStatus } from "@/types/agents";
+import type { Concession, DealTerm, LiveResume, PersonRead, WalkAwayStatus } from "@/types/agents";
 import { WalkAwayAlert } from "./WalkAwayAlert";
 import { DealSheet } from "./DealSheet";
 import { TalkTimeCoach } from "./TalkTimeCoach";
@@ -19,6 +19,7 @@ import {
   contactsFromSetup,
   namesForCoach,
   plainProfile,
+  rolesForCoach,
   sideOf,
   theirLabel,
   theirVoices,
@@ -64,6 +65,7 @@ export function LiveMonitorPanel() {
   const [dealSheet, setDealSheet] = useState<DealTerm[]>([]);
   const [walkAway, setWalkAway] = useState<WalkAwayStatus | null>(null);
   const [concessions, setConcessions] = useState<Concession[]>([]);
+  const [people, setPeople] = useState<PersonRead[]>([]);
   const [restored, setRestored] = useState(false);
   const [votes, setVotes] = useState<Record<string, Vote>>({});
   // Non-urgent tips wait here for a natural pause so they don't land mid-sentence.
@@ -116,6 +118,7 @@ export function LiveMonitorPanel() {
       setDealSheet(snap.dealSheet);
       setWalkAway(snap.walkAway);
       setConcessions(snap.concessions);
+      setPeople(snap.people);
       isFirstCallRef.current = false;
     }
     setRestored(true);
@@ -123,8 +126,8 @@ export function LiveMonitorPanel() {
 
   useEffect(() => {
     if (!meetingId || !restored) return;
-    saveLiveSnapshot(meetingId, { speaker0Is, speakerNames, transcript, insights, commitments, dealSheet, walkAway, concessions });
-  }, [meetingId, restored, speaker0Is, speakerNames, transcript, insights, commitments, dealSheet, walkAway, concessions]);
+    saveLiveSnapshot(meetingId, { speaker0Is, speakerNames, transcript, insights, commitments, dealSheet, walkAway, concessions, people });
+  }, [meetingId, restored, speaker0Is, speakerNames, transcript, insights, commitments, dealSheet, walkAway, concessions, people]);
 
   const toSpeaker = (speakerId: number): "us" | "them" => sideOf(speakerId, speaker0Is);
 
@@ -158,6 +161,33 @@ export function LiveMonitorPanel() {
   /** First name-ish label for a voice on their side, for "Priya said:"; "They" when unnamed. */
   const nameOfVoice = (voice: string | undefined): string | undefined =>
     voice !== undefined ? speakerNames[voice]?.name.trim() || undefined : undefined;
+
+  // The coach's read of each person, matched to their voice by the label the user gave.
+  const readsByVoice = useMemo(() => {
+    const out: Record<string, PersonRead> = {};
+    for (const voice of voices) {
+      const label = plainProfile(speakerNames[voice]);
+      const read = label ? people.find(p => p.name === label) : undefined;
+      if (read) out[voice] = read;
+    }
+    return out;
+  }, [voices, speakerNames, people]);
+
+  /** Everyone the user named on their side, with the part they set and the coach's last read. */
+  const peopleForRecap = (): PersonRead[] =>
+    voices.flatMap(voice => {
+      const profile = speakerNames[voice];
+      const name = plainProfile(profile);
+      if (!name) return [];
+      const read = readsByVoice[voice];
+      return [{
+        name,
+        ...(profile?.dealRole ? { dealRole: profile.dealRole } : {}),
+        stance: read?.stance ?? "unclear",
+        caresAbout: read?.caresAbout ?? "",
+        updatedAt: read?.updatedAt ?? new Date().toISOString(),
+      }];
+    });
 
   const renameVoice = (voice: string, profile: SpeakerProfile) => {
     setSpeakerNames(prev => ({ ...prev, [voice]: profile }));
@@ -193,6 +223,7 @@ export function LiveMonitorPanel() {
     dealSheet?: DealTerm[];
     walkAway?: WalkAwayStatus | null;
     concessions?: Concession[];
+    people?: PersonRead[];
     version?: number;
   }) => {
     const stale = typeof data.version === "number" && data.version < stateVersionRef.current;
@@ -200,6 +231,7 @@ export function LiveMonitorPanel() {
     if (!stale) {
       if (data.dealSheet) setDealSheet(data.dealSheet);
       if (data.concessions) setConcessions(data.concessions);
+      if (data.people) setPeople(data.people);
       if (data.walkAway !== undefined) setWalkAway(data.walkAway);
     }
     if (data.insights?.length) {
@@ -262,6 +294,7 @@ export function LiveMonitorPanel() {
       concessions,
       commitments,
       insightTexts: insights.map(i => i.text).slice(0, 50),
+      people,
     };
   };
 
@@ -281,6 +314,7 @@ export function LiveMonitorPanel() {
           segments,
           isFirstCall: isFirstCallRef.current,
           speakerNames: namesForCoach(speakerNamesRef.current),
+          speakerRoles: rolesForCoach(speakerNamesRef.current),
           context: sendContext && setup ? { setup, research, strategy, resume: buildResume() } : undefined,
         })
       });
@@ -479,7 +513,7 @@ export function LiveMonitorPanel() {
       return;
     }
 
-    setRecapData(fullTranscript, commitments, { dealSheet, concessions });
+    setRecapData(fullTranscript, commitments, { dealSheet, concessions, people: peopleForRecap() });
     
     stopListening();
     router.push("/recap"); 
@@ -569,7 +603,7 @@ export function LiveMonitorPanel() {
             </div>
           </div>
           
-          <SpeakerNames voices={voices} names={speakerNames} contacts={contacts} lastSaid={lastSaid} onChange={renameVoice} />
+          <SpeakerNames voices={voices} names={speakerNames} contacts={contacts} lastSaid={lastSaid} reads={readsByVoice} onChange={renameVoice} />
 
           <div className="flex-1 overflow-y-auto p-4 space-y-3 custom-scrollbar relative">
             {transcript.length === 0 && (

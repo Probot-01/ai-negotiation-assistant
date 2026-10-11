@@ -5,7 +5,7 @@
  */
 import type { LiveInsight } from "@/types/insight";
 import type { Commitment } from "@/types/commitment";
-import type { Concession, DealTerm, WalkAwayStatus } from "@/types/agents";
+import type { Concession, DealTerm, PersonRead, WalkAwayStatus } from "@/types/agents";
 import type { SpeakerNames } from "./speakers";
 
 export interface TranscriptSegment {
@@ -26,6 +26,8 @@ export interface LiveSnapshot {
   dealSheet: DealTerm[];
   walkAway: WalkAwayStatus | null;
   concessions: Concession[];
+  /** The coach's read of each named person on their side. */
+  people: PersonRead[];
 }
 
 const KEY_PREFIX = "negoiq-live:";
@@ -45,6 +47,7 @@ export function loadLiveSnapshot(meetingId: string): LiveSnapshot | null {
       dealSheet: Array.isArray(snap.dealSheet) ? snap.dealSheet : [],
       walkAway: snap.walkAway ?? null,
       concessions: Array.isArray(snap.concessions) ? snap.concessions : [],
+      people: Array.isArray(snap.people) ? snap.people : [],
     };
   } catch {
     return null;

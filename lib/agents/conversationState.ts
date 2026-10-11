@@ -15,6 +15,8 @@ export class ConversationState {
   public commitments: Commitment[] = [];
   /** Names the user gave to voices on their side, e.g. { "2": "Priya (CFO)" }. */
   public speakerNames: Record<string, string> = {};
+  /** The part each named voice plays in the deal ("decision maker", "blocker", ...). */
+  public speakerRoles: Record<string, string> = {};
 
   private readonly MAX_WORDS_BEFORE_COMPRESSION = 750;
 

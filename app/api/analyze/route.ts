@@ -2,8 +2,9 @@ import { NextRequest } from "next/server";
 import { AnalyzeRequestSchema } from "@/types/agents";
 import { ConversationState } from "@/lib/agents/conversationState";
 import { buildCachedSystemPrompt } from "@/lib/agents/cachedContext";
-import { MonitorAgent, type RawDealTerm, type RawWalkAway } from "@/lib/agents/monitorAgent";
-import type { DealTerm, WalkAwayStatus } from "@/types/agents";
+import { MonitorAgent, type MonitorResult, type RawDealTerm, type RawWalkAway } from "@/lib/agents/monitorAgent";
+import type { DealRole } from "@/lib/context/speakers";
+import type { DealTerm, PersonRead, WalkAwayStatus } from "@/types/agents";
 import { liveSessions, type LiveSession } from "@/lib/agents/liveSessionStore";
 import { hasSubscribers, publish } from "@/lib/agents/liveStream";
 import { UsageCapError, withMeeting } from "@/lib/observability/usage";
@@ -60,6 +61,32 @@ function mergeWalkAway(previous: WalkAwayStatus | null, incoming: RawWalkAway | 
   return { ...incoming, updatedAt: levelChanged ? now : previous.updatedAt };
 }
 
+/** Replaces each person's read with the newest one; updatedAt only moves when the stance changes. */
+function mergePeople(previous: PersonRead[], incoming: MonitorResult["people"], now: string): PersonRead[] {
+  const byName = new Map(previous.map(p => [p.name, p]));
+  for (const raw of incoming) {
+    const prev = byName.get(raw.name);
+    byName.set(raw.name, {
+      name: raw.name,
+      stance: raw.stance,
+      caresAbout: raw.caresAbout || prev?.caresAbout || "",
+      updatedAt: prev && prev.stance === raw.stance ? prev.updatedAt : now,
+    });
+  }
+  return Array.from(byName.values());
+}
+
+/** People as the screen shows them: only names the user still uses, with the deal role they set. */
+function currentPeople(state: LiveSession): PersonRead[] {
+  const { speakerNames, speakerRoles } = state.conversationState;
+  return state.people.flatMap(person => {
+    const voice = Object.keys(speakerNames).find(v => speakerNames[v] === person.name);
+    if (voice === undefined) return [];
+    const dealRole = speakerRoles[voice] as DealRole | undefined;
+    return [{ ...person, ...(dealRole ? { dealRole } : {}) }];
+  });
+}
+
 const LEVEL_RANK = { unknown: 0, safe: 1, approaching: 2, crossed: 3 } as const;
 
 /**
@@ -105,6 +132,7 @@ function snapshot(state: LiveSession) {
     dealSheet: state.dealSheet,
     walkAway: state.walkAway,
     concessions: state.concessions,
+    people: currentPeople(state),
     version: state.version,
   };
 }
@@ -133,12 +161,14 @@ async function runAnalysis(meetingId: string, state: LiveSession) {
         concessions: state.concessions,
         recentInsights: state.recentInsights,
         feedback: state.feedback,
+        people: state.people,
       });
     });
     const analyzedAt = new Date().toISOString();
     state.dealSheet = mergeDealSheet(state.dealSheet, result.dealSheet, analyzedAt);
     state.walkAway = mergeWalkAway(state.walkAway, result.walkAway, analyzedAt);
     state.concessions = [...state.concessions, ...result.newConcessions];
+    state.people = mergePeople(state.people, result.people, analyzedAt);
     state.recentInsights = [...state.recentInsights, ...result.insights.map(i => i.text)].slice(-RECENT_INSIGHTS_KEPT);
     state.version++;
     return result.insights;
@@ -189,7 +219,7 @@ export async function POST(req: NextRequest) {
       return json({ error: "Invalid request", details: parsed.error.flatten() }, 400);
     }
 
-    const { meetingId, segments, isFirstCall, context, speakerNames } = parsed.data;
+    const { meetingId, segments, isFirstCall, context, speakerNames, speakerRoles } = parsed.data;
     const now = Date.now();
     evictIdleSessions(now);
 
@@ -222,6 +252,7 @@ export async function POST(req: NextRequest) {
         dealSheet: resume?.dealSheet ?? [],
         walkAway: resume?.walkAway ?? null,
         concessions: resume?.concessions ?? [],
+        people: (resume?.people ?? []).map(r => ({ name: r.name, stance: r.stance, caresAbout: r.caresAbout, updatedAt: r.updatedAt })),
         recentInsights: resume?.insightTexts ?? [],
         // Survives a server restart: votes are on disk.
         feedback: readInsightFeedback(meetingId).map(f => ({ text: f.text, vote: f.vote })),
@@ -235,6 +266,7 @@ export async function POST(req: NextRequest) {
     const state = sessionStore.get(meetingId)!;
     state.lastSeenAt = now;
     if (speakerNames) state.conversationState.speakerNames = speakerNames;
+    if (speakerRoles) state.conversationState.speakerRoles = speakerRoles;
 
     // Every segment is stored, whether or not an analysis runs on this call.
     for (const seg of segments) {

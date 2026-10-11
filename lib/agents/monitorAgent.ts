@@ -4,7 +4,7 @@ import { analyzeSentiment } from "@/lib/agents/sentimentAnalyzer";
 import { queryGraph } from "@/lib/db/knowledgeGraph";
 import { retrieveContext } from "@/lib/rag/retrieve";
 import type { LiveInsight } from "@/types/insight";
-import type { Concession, DealTerm, WalkAwayStatus } from "@/types/agents";
+import type { Concession, DealTerm, PersonRead, Stance, WalkAwayStatus } from "@/types/agents";
 import { findQuoteSpeaker, isNearDuplicate, normalizeText } from "./liveChecks";
 
 const INSIGHT_TYPES = ["opportunity", "warning", "question", "flag", "commitment"];
@@ -70,6 +70,20 @@ const INSIGHTS_SCHEMA = {
         additionalProperties: false
       }
     },
+    people: {
+      type: "array",
+      description: "Your read of each NAMED person on their side who has spoken. Empty if no one on their side is named.",
+      items: {
+        type: "object",
+        properties: {
+          name: { type: "string", description: "The person's label exactly as given under PEOPLE ON THEIR SIDE." },
+          stance: { type: "string", enum: ["supportive", "neutral", "resistant"], description: "How they feel about our proposal, from what they said." },
+          caresAbout: { type: "string", description: "In under 12 words, what they care about most, from what they said." }
+        },
+        required: ["name", "stance", "caresAbout"],
+        additionalProperties: false
+      }
+    },
     walkAway: {
       type: "object",
       description: "How their current offer compares to our walk-away point.",
@@ -84,13 +98,14 @@ const INSIGHTS_SCHEMA = {
       additionalProperties: false
     }
   },
-  required: ["insights", "dealSheet", "concessions", "walkAway"],
+  required: ["insights", "dealSheet", "concessions", "people", "walkAway"],
   additionalProperties: false
 };
 
 export type RawDealTerm = Omit<DealTerm, "updatedAt">;
 export type RawWalkAway = Omit<WalkAwayStatus, "updatedAt">;
 type RawConcession = Omit<Concession, "id" | "timestamp"> & { quote: string };
+type RawPerson = { name: string; stance: Exclude<Stance, "unclear">; caresAbout: string };
 type RawInsight = Omit<LiveInsight, "id" | "timestamp"> & { speaker: "us" | "them" | "none"; sourceQuote: string };
 
 export interface MonitorContext {
@@ -106,6 +121,8 @@ export interface MonitorContext {
   recentInsights: string[];
   /** The user's thumbs up/down on earlier tips. */
   feedback?: { text: string; vote: "up" | "down" }[];
+  /** The previous read of each named person on their side. */
+  people?: PersonRead[];
 }
 
 export interface MonitorResult {
@@ -114,6 +131,15 @@ export interface MonitorResult {
   walkAway: RawWalkAway;
   /** Concessions new in this analysis (already de-duplicated against ctx.concessions). */
   newConcessions: Concession[];
+  /** This analysis's read of the named people who spoke; names checked against the user's. */
+  people: RawPerson[];
+}
+
+/** The user's label for a person the model named: exact, or the name before the title ("Priya" for "Priya, CFO"). */
+function matchPerson(people: string[], said: string | undefined): string | undefined {
+  const key = said?.trim().toLowerCase();
+  if (!key) return undefined;
+  return people.find(p => p.toLowerCase() === key || p.toLowerCase().startsWith(`${key},`));
 }
 
 export class MonitorAgent {
@@ -138,8 +164,19 @@ export class MonitorAgent {
       .join('\n');
 
     const people = Array.from(new Set(Object.values(conversationState.speakerNames)));
+    const voiceWithRole = (person: string) =>
+      Object.entries(conversationState.speakerNames).find(([voice, name]) => name === person && conversationState.speakerRoles[voice])?.[0];
+    const peopleList = people
+      .map(p => {
+        const voice = voiceWithRole(p);
+        return voice ? `${p} [${conversationState.speakerRoles[voice]}]` : p;
+      })
+      .join("; ");
+    const previousReads = (ctx.people ?? []).filter(r => people.includes(r.name));
     const peopleBlock = people.length
-      ? `\nPEOPLE ON THEIR SIDE: ${people.join("; ")}. Their lines are labeled with the speaker's name. When a tip is about something one of them said or wants, name that person (e.g. "Ask Priya..."), and keep in mind their role.\n`
+      ? `\nPEOPLE ON THEIR SIDE: ${peopleList}. Their lines are labeled with the speaker's name; a part in the deal set by the user is in brackets. When a tip is about something one of them said or wants, name that person (e.g. "Ask Priya..."), and keep in mind their role. Aim persuasion at the decision maker, answer a blocker's objection before it hardens, and lean on a champion to carry our case.
+Previous read of them: ${previousReads.length ? previousReads.map(r => `${r.name}: ${r.stance}, cares about ${r.caresAbout || "?"}`).join("; ") : "none yet"}.
+In "people", give your current read of each of them who has spoken: stance toward our proposal and what they care about most, both based on what they actually said. Keep the previous read unless what they said since changes it.\n`
       : "";
 
     const ragFormatted = ragChunks
@@ -219,6 +256,7 @@ Keep the previous level unless the conversation gives a reason to change it. Fil
 
     const result = await generateJson<{
       insights: RawInsight[];
+      people: RawPerson[];
       dealSheet: RawDealTerm[];
       concessions: RawConcession[];
       walkAway: RawWalkAway;
@@ -302,11 +340,19 @@ Keep the previous level unless the conversation gives a reason to change it. Fil
 
     // Only keep a speaker name the user actually gave; the model may otherwise invent one.
     const dealSheet = (result.dealSheet ?? []).map(({ theirSpeaker, ...term }) => {
-      const said = theirSpeaker?.trim().toLowerCase();
-      const person = said ? people.find(p => p.toLowerCase() === said || p.toLowerCase().startsWith(`${said},`)) : undefined;
+      const person = matchPerson(people, theirSpeaker);
       return person ? { ...term, theirSpeaker: person } : term;
     });
 
-    return { insights, dealSheet, walkAway: result.walkAway, newConcessions };
+    // Only people the user named, one read each; the model may otherwise invent people.
+    const reads: RawPerson[] = [];
+    for (const raw of result.people ?? []) {
+      const person = matchPerson(people, raw?.name);
+      if (!person || reads.some(r => r.name === person)) continue;
+      if (!["supportive", "neutral", "resistant"].includes(raw.stance)) continue;
+      reads.push({ name: person, stance: raw.stance, caresAbout: (raw.caresAbout ?? "").trim().slice(0, 300) });
+    }
+
+    return { insights, dealSheet, walkAway: result.walkAway, newConcessions, people: reads };
   }
 }

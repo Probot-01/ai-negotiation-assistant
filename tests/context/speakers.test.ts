@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import {
   contactsFromSetup,
   namesForCoach,
+  rolesForCoach,
   sideOf,
   theirLabel,
   theirVoices,
@@ -78,5 +79,18 @@ describe("contactsFromSetup", () => {
   it("returns nothing when the setup names nobody", () => {
     expect(contactsFromSetup({ counterpartyContact: "", counterpartyRole: "" })).toEqual([]);
     expect(contactsFromSetup(null)).toEqual([]);
+  });
+});
+
+describe("rolesForCoach", () => {
+  it("sends only known deal roles on voices that have a name or title", () => {
+    expect(
+      rolesForCoach({
+        "1": { name: "Priya", role: "CFO", dealRole: "decision maker" },
+        "2": { name: "", role: "", dealRole: "blocker" },
+        "3": { name: "Raj", role: "", dealRole: "" },
+        "4": { name: "Ana", role: "", dealRole: "boss" as never },
+      })
+    ).toEqual({ "1": "decision maker" });
   });
 });
