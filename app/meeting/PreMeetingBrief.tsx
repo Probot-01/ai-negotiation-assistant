@@ -6,6 +6,7 @@ import { useMeeting } from "@/lib/context/MeetingContext";
 import type { ResearchSource, ResearchSummary } from "@/types/research";
 import type { StrategyBrief } from "@/types/strategy";
 import { CheatSheet, CitedText, KeyFindings } from "./BriefParts";
+import CounterpartyHistoryPanel from "@/components/counterparty/CounterpartyHistoryPanel";
 
 type StreamStage = "idle" | "researching" | "research_complete" | "strategizing" | "complete" | "error";
 
@@ -157,6 +158,8 @@ export function PreMeetingBrief() {
           Rehearse this negotiation →
         </Link>
       </div>
+
+      <CounterpartyHistoryPanel company={setup.counterpartyCompany} meetingId={meetingId} />
 
       {stage === "error" && (
         <div role="alert" className="mb-6 p-4 rounded-lg bg-red-950/30 border border-red-900 text-red-200">
