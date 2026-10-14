@@ -166,12 +166,63 @@ describe("DeepgramStream", () => {
     const stream = makeStream();
     await stream.start();
     sockets[0].open();
-    stream.stop();
+    const stopped = stream.stop();
     expect(sockets[0].sent).toContain(JSON.stringify({ type: "CloseStream" }));
-    expect(sockets[0].closed).toBe(true);
     sockets[0].onclose?.({ code: 1000 });
+    await stopped;
+    expect(sockets[0].closed).toBe(true);
     await vi.advanceTimersByTimeAsync(10000);
     expect(sockets).toHaveLength(1);
     expect(states.at(-1)).toBe("closed");
+  });
+
+  it("stop() keeps reporting Deepgram's last results until its closing Metadata", async () => {
+    const stream = makeStream();
+    await stream.start();
+    sockets[0].open();
+    let done = false;
+    const stopped = stream.stop().then(() => { done = true; });
+    stream.send(chunk(9)); // nothing is sent after stop
+    expect(sockets[0].closed).toBe(false);
+
+    sockets[0].message({ type: "Results", channel_index: [0, 2], is_final: true, channel: { alternatives: [{ transcript: "last words", words: [] }] } });
+    await Promise.resolve();
+    expect(done).toBe(false);
+    expect(results.map(r => r.text)).toEqual(["last words"]);
+    expect(states.at(-1)).not.toBe("closed");
+
+    sockets[0].message({ type: "Metadata", request_id: "r1" });
+    await stopped;
+    expect(sockets[0].closed).toBe(true);
+    expect(states.at(-1)).toBe("closed");
+    expect(sockets[0].sent.filter(d => typeof d !== "string")).toEqual([]);
+  });
+
+  it("stop() closes anyway after the timeout when Deepgram never answers", async () => {
+    const stream = makeStream({ closeTimeoutMs: 2000 });
+    await stream.start();
+    sockets[0].open();
+    let done = false;
+    void stream.stop().then(() => { done = true; });
+    await vi.advanceTimersByTimeAsync(1999);
+    expect(done).toBe(false);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(done).toBe(true);
+    expect(sockets[0].closed).toBe(true);
+    // Late messages after the close are ignored.
+    sockets[0].message({ type: "Results", is_final: true, channel: { alternatives: [{ transcript: "too late" }] } });
+    expect(results).toEqual([]);
+  });
+
+  it("stop() resolves at once when the socket isn't open, and twice returns the same wait", async () => {
+    const stream = makeStream();
+    await stream.start();
+    await stream.stop();
+    expect(sockets[0].closed).toBe(true);
+
+    const other = makeStream();
+    await other.start();
+    sockets[1].open();
+    expect(other.stop()).toBe(other.stop());
   });
 });

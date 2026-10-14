@@ -1,5 +1,6 @@
 import { z } from "zod";
 import { DEAL_ROLES, type DealRole } from "@/lib/context/speakers";
+import { isValidMeetingId } from "@/lib/security/meetingId";
 
 // ─── Research Agent ───────────────────────────────────────────────────────────
 
@@ -145,7 +146,7 @@ export interface DealOutcome {
 }
 
 export const AnalyzeRequestSchema = z.object({
-  meetingId: z.string().min(1),
+  meetingId: z.string().refine(isValidMeetingId, "Invalid meetingId"),
   /** Every final transcript segment the client has collected since its last successful call. May be empty (flush request). */
   segments: z.array(TranscriptSegmentSchema).max(500).default([]),
   /** Names the user gave to voices on their side ("2" -> "Priya (CFO)"). Sent on every call; the latest wins. */
@@ -158,6 +159,11 @@ export const AnalyzeRequestSchema = z.object({
     .record(z.string().max(20), z.enum(DEAL_ROLES))
     .refine(m => Object.keys(m).length <= 20, "Too many speakers")
     .optional(),
+  /**
+   * Mic-only capture: whether diarized speaker 0 is the user ("me") or them. When it changes
+   * mid-meeting, the server relabels the turns it already has.
+   */
+  speaker0Is: z.enum(["me", "them"]).optional(),
   /** True when the client starts a fresh live session; resets the server-side conversation. */
   isFirstCall: z.boolean().optional(),
   /** The user's meeting plan. Required when the server has no session for this meetingId (first call, or after a server restart). */

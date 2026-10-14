@@ -4,6 +4,7 @@ import {
   createSessionToken,
   getAccessPassword,
   passwordMatches,
+  secureCookies,
   verifySessionToken,
 } from "@/lib/security/session";
 
@@ -60,5 +61,14 @@ describe("passwordMatches", () => {
     expect(await passwordMatches(SECRET, SECRET)).toBe(true);
     expect(await passwordMatches(SECRET + " ", SECRET)).toBe(false);
     expect(await passwordMatches("", SECRET)).toBe(false);
+  });
+});
+
+describe("secureCookies", () => {
+  it("is on in production unless COOKIE_SECURE turns it off", () => {
+    expect(secureCookies({ NODE_ENV: "production" })).toBe(true);
+    expect(secureCookies({ NODE_ENV: "production", COOKIE_SECURE: "false" })).toBe(false);
+    expect(secureCookies({ NODE_ENV: "development" })).toBe(false);
+    expect(secureCookies({ NODE_ENV: "development", COOKIE_SECURE: "true" })).toBe(true);
   });
 });

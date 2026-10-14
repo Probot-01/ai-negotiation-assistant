@@ -6,10 +6,11 @@
  */
 
 import { embedQuery, embedChunks } from "./embedder";
-import { queryChunks, upsertChunks } from "@/lib/db/vectorStore";
+import { getOrCreateCollection, queryChunks, upsertChunks } from "@/lib/db/vectorStore";
 import { rerankChunks } from "./reranker";
-import { chunkBySemanticBreaks, type ChunkerMetadataInput } from "./chunker";
+import { chunkBySemanticBreaks, stableId, type ChunkerMetadataInput } from "./chunker";
 import type { DocumentChunk } from "@/types/chunk";
+import { assertMeetingNotDeleted } from "@/lib/privacy/tombstones";
 
 export interface RetrieveOptions {
   topK?: number;
@@ -54,23 +55,47 @@ export async function retrieveContext(
  * 1. Chunk by semantic breaks
  * 2. Embed chunks
  * 3. Upsert to vector store
+ *
+ * Chunk ids are derived from the meeting, the sourceId and the chunk's position, so ingesting
+ * the same source again overwrites its chunks instead of adding copies. Without a sourceId the
+ * content itself identifies the source. For a source whose text changes (a regenerated recap),
+ * pass a fixed sourceId and replaceSource, so chunks left over from a longer earlier version
+ * are removed too.
+ * Throws MeetingDeletedError for a deleted meeting, so a late ingest can't recreate its index.
  */
 export async function ingestDocument(
   meetingId: string,
   text: string,
-  metadata: Omit<ChunkerMetadataInput, "sourceId"> & { sourceId?: string }
+  metadata: Omit<ChunkerMetadataInput, "sourceId"> & { sourceId?: string },
+  { replaceSource = false }: { replaceSource?: boolean } = {}
 ): Promise<number> {
-  // Ensure we have a sourceId
-  const sourceId = metadata.sourceId ?? crypto.randomUUID();
-  
+  assertMeetingNotDeleted(meetingId);
+  const sourceId = metadata.sourceId ?? stableId(meetingId, metadata.sourceType, text);
+
   // 1. Chunk
-  const chunks = chunkBySemanticBreaks(text, { ...metadata, sourceId });
+  const chunks = chunkBySemanticBreaks(text, { ...metadata, sourceId }, meetingId);
 
   // 2. Embed
   const embeddedChunks = await embedChunks(chunks);
 
-  // 3. Store
+  // 3. Store (checked again: the meeting may have been deleted while embedding)
+  assertMeetingNotDeleted(meetingId);
   await upsertChunks(meetingId, embeddedChunks);
 
+  if (replaceSource) await removeStaleChunks(meetingId, sourceId, chunks);
+
   return chunks.length;
+}
+
+/** Drops chunks of this source that the latest ingest didn't overwrite. Best effort. */
+async function removeStaleChunks(meetingId: string, sourceId: string, chunks: DocumentChunk[]): Promise<void> {
+  try {
+    const collection = await getOrCreateCollection(meetingId);
+    const current = new Set(chunks.map(c => c.id));
+    const { ids } = await collection.get({ where: { sourceId }, include: [] });
+    const stale = ids.filter(id => !current.has(id));
+    if (stale.length > 0) await collection.delete({ ids: stale });
+  } catch (error) {
+    console.warn(`[ingest] Could not remove stale chunks of ${sourceId} (non-fatal):`, error);
+  }
 }

@@ -154,9 +154,16 @@ function makeCollection(name) {
     async count() {
       return rows.size;
     },
-    async get() {
-      const all = [...rows.values()];
+    async get({ where } = {}) {
+      // Supports the simple { field: value } filters the app uses.
+      const all = [...rows.values()].filter((r) =>
+        Object.entries(where ?? {}).every(([k, v]) => r.metadata?.[k] === v)
+      );
       return { ids: all.map((r) => r.id), documents: all.map((r) => r.document), metadatas: all.map((r) => r.metadata) };
+    },
+    async delete({ ids = [] } = {}) {
+      ids.forEach((id) => rows.delete(id));
+      logCall("chroma", { op: "delete", collection: name, count: ids.length });
     },
   };
 }
@@ -195,7 +202,13 @@ function hashEmbedding(text) {
 }
 const transformersFake = {
   env: {},
-  pipeline: async () => async (text) => ({ data: hashEmbedding(String(text)) }),
+  // Like the real feature-extraction pipeline: a [count, 384] tensor, flattened row by row.
+  pipeline: async () => async (input) => {
+    const texts = Array.isArray(input) ? input : [input];
+    const data = new Float32Array(texts.length * 384);
+    texts.forEach((text, i) => data.set(hashEmbedding(String(text)), i * 384));
+    return { data, dims: [texts.length, 384] };
+  },
 };
 
 globalThis.__e2eFakes = { chromadb: chromaFake, transformers: transformersFake };

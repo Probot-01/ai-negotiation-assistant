@@ -6,8 +6,10 @@ const rag = vi.hoisted(() => ({ ingestDocument: vi.fn() }));
 vi.mock("@/lib/agents/RecapAgent", () => ({ RecapAgent: class { run = agent.run; } }));
 vi.mock("@/lib/rag/retrieve", () => ({ ingestDocument: rag.ingestDocument }));
 vi.mock("@/lib/llm", () => ({ isRateLimitError: () => false }));
-const store = vi.hoisted(() => ({ saveFollowUpsFromRecap: vi.fn() }));
-vi.mock("@/lib/followups/store", () => ({ saveFollowUpsFromRecap: store.saveFollowUpsFromRecap }));
+const store = vi.hoisted(() => ({ saveFollowUpsFromRecap: vi.fn(), readFollowUps: vi.fn() }));
+vi.mock("@/lib/followups/store", () => ({ saveFollowUpsFromRecap: store.saveFollowUpsFromRecap, readFollowUps: store.readFollowUps }));
+const recapStore = vi.hoisted(() => ({ saveRecap: vi.fn(), readRecap: vi.fn() }));
+vi.mock("@/lib/recap/store", () => recapStore);
 
 import { POST } from "@/app/api/recap/route";
 
@@ -27,6 +29,7 @@ beforeEach(() => {
   agent.run.mockReset().mockResolvedValue({ outcome: "o", whatWorked: "", whatToImprove: "", actionItems: [] });
   rag.ingestDocument.mockReset().mockResolvedValue(undefined);
   store.saveFollowUpsFromRecap.mockReset().mockReturnValue([]);
+  recapStore.saveRecap.mockReset().mockReturnValue({ recap: {}, generatedAt: "2026-10-10T12:00:00.000Z" });
   vi.spyOn(console, "error").mockImplementation(() => {});
 });
 
@@ -51,6 +54,12 @@ describe("POST /api/recap", () => {
     const res = await call(valid);
     expect(res.status).toBe(200);
     expect(agent.run.mock.calls[0][4]).toBe("2026-10-10");
+  });
+
+  it("indexes the recap under a fixed source id, so regenerating overwrites it", async () => {
+    await call(valid);
+    expect(rag.ingestDocument.mock.calls[0][2]).toMatchObject({ sourceId: "transcript", sourceType: "recap" });
+    expect(rag.ingestDocument.mock.calls[0][3]).toEqual({ replaceSource: true });
   });
 });
 

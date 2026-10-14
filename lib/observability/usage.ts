@@ -18,6 +18,7 @@ import { AsyncLocalStorage } from "node:async_hooks";
 import fs from "node:fs";
 import path from "node:path";
 import { meetingDataPath } from "@/lib/security/meetingId";
+import { isMeetingDeleted } from "@/lib/privacy/tombstones";
 import { logger } from "./logger";
 
 /** USD per million tokens. Source: Anthropic pricing, checked 2026-10-10. */
@@ -139,6 +140,7 @@ function loadFromDisk(meetingId: string): UsageTotals | null {
 }
 
 function saveToDisk(meetingId: string, t: UsageTotals): void {
+  if (isMeetingDeleted(meetingId)) return;
   try {
     const file = usageFilePath(meetingId);
     fs.mkdirSync(path.dirname(file), { recursive: true });
@@ -246,7 +248,8 @@ export function recordUsage(call: {
     unpricedModel: cost === null ? true : undefined,
   });
 
-  if (!meetingId) return;
+  // A call that finished after its meeting was deleted must not write the totals back.
+  if (!meetingId || isMeetingDeleted(meetingId)) return;
 
   let t = totalsFor(meetingId);
   if (!t) {

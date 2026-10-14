@@ -2,7 +2,7 @@
 
 import React, { useEffect, useState, useRef } from "react";
 import Link from "next/link";
-import { useMeeting } from "@/lib/context/MeetingContext";
+import { isErrorBrief, useMeeting } from "@/lib/context/MeetingContext";
 import type { ResearchSource, ResearchSummary } from "@/types/research";
 import type { StrategyBrief } from "@/types/strategy";
 import { CheatSheet, CitedText, KeyFindings } from "./BriefParts";
@@ -10,8 +10,22 @@ import CounterpartyHistoryPanel from "@/components/counterparty/CounterpartyHist
 
 type StreamStage = "idle" | "researching" | "research_complete" | "strategizing" | "complete" | "error";
 
+/** The message inside the orchestrator's "[ERROR: ...]" placeholder brief. */
+function errorBriefMessage(strategy: StrategyBrief): string {
+  const match = /\[ERROR:\s*([\s\S]*?)\]\s*$/.exec(strategy.situationAnalysis ?? "");
+  return match?.[1]?.trim() || "The strategy brief could not be generated.";
+}
+
+/** A readable reason for a failed request, from the server's JSON error when it sent one. */
+async function describeHttpError(res: Response): Promise<string> {
+  const body = await res.json().catch(() => null) as { error?: unknown } | null;
+  const detail = typeof body?.error === "string" ? body.error : null;
+  if (res.status === 402 && detail) return detail;
+  return detail ? `The server rejected the request (${res.status}): ${detail}` : `The server returned an error (${res.status}). Please try again.`;
+}
+
 export function PreMeetingBrief() {
-  const { meetingId, setup, research: contextResearch, strategy: contextStrategy, setAnalysisData } = useMeeting();
+  const { meetingId, setup, research: contextResearch, strategy: contextStrategy, setAnalysisData, getBriefRun, setBriefRun } = useMeeting();
   
   const [stage, setStage] = useState<StreamStage>("idle");
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
@@ -19,25 +33,85 @@ export function PreMeetingBrief() {
   const [localResearch, setLocalResearch] = useState<ResearchSummary | null>(null);
   const [localStrategy, setLocalStrategy] = useState<StrategyBrief | null>(null);
 
-  const hasStartedRef = useRef(false);
+  /** The in-flight request, aborted when this page unmounts. */
+  const abortRef = useRef<AbortController | null>(null);
 
-  const startStream = async () => {
+  /**
+   * Runs the pipeline. With `research` from an earlier run only the strategy step
+   * is redone (no new web searches); otherwise everything runs from scratch.
+   */
+  const startStream = async (research?: ResearchSummary | null) => {
     if (!meetingId || !setup) return;
-    
-    setStage("researching");
+
+    abortRef.current?.abort();
+    const controller = new AbortController();
+    abortRef.current = controller;
+    setBriefRun(meetingId, { status: "running" });
+
+    setStage(research ? "strategizing" : "researching");
     setErrorMsg(null);
-    setLocalResearch(null);
+    setLocalResearch(research ?? null);
     setLocalStrategy(null);
-    
+
+    const fail = (message: string) => {
+      setBriefRun(meetingId, { status: "failed", error: message });
+      setStage("error");
+      setErrorMsg(message);
+    };
+
+    // Only a "complete" or "error" event ends a run; a stream that stops without one failed.
+    let finished = false;
+
+    const handleStageUpdate = (payload: { stage: string, message?: string, data?: unknown }) => {
+      switch (payload.stage) {
+        case "researching":
+          setStage("researching");
+          break;
+        case "research_complete":
+          setStage("research_complete");
+          if (payload.data) {
+            setLocalResearch(payload.data as ResearchSummary);
+          }
+          break;
+        case "strategizing":
+          setStage("strategizing");
+          break;
+        case "complete": {
+          finished = true;
+          if (!payload.data) {
+            fail("The server finished without returning a brief. Please try again.");
+            break;
+          }
+          const { research: doneResearch, strategy } = payload.data as { research: ResearchSummary; strategy: StrategyBrief };
+          setLocalResearch(doneResearch);
+          // The context drops an error brief, but keeps the research for a strategy-only retry.
+          setAnalysisData(doneResearch, strategy);
+          if (isErrorBrief(strategy)) {
+            fail(errorBriefMessage(strategy));
+          } else {
+            setBriefRun(meetingId, { status: "done" });
+            setLocalStrategy(strategy);
+            setStage("complete");
+          }
+          break;
+        }
+        case "error":
+          finished = true;
+          fail(payload.message || "An unknown error occurred.");
+          break;
+      }
+    };
+
     try {
       const res = await fetch("/api/research", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ meetingId, setup }),
+        body: JSON.stringify(research ? { meetingId, setup, research } : { meetingId, setup }),
+        signal: controller.signal,
       });
 
-      if (!res.body) throw new Error("No response body");
-      if (!res.ok) throw new Error("API request failed");
+      if (!res.ok) throw new Error(await describeHttpError(res));
+      if (!res.body) throw new Error("The server sent an empty response. Please try again.");
 
       const reader = res.body.getReader();
       const decoder = new TextDecoder("utf-8");
@@ -66,40 +140,33 @@ export function PreMeetingBrief() {
           }
         }
       }
+
+      if (!finished) {
+        fail("The connection to the server closed before the brief was finished. Please retry.");
+      }
     } catch (err) {
-      setStage("error");
-      setErrorMsg(String(err));
+      // Leaving the page aborts the request on purpose; the unmount cleanup records it.
+      if (controller.signal.aborted) return;
+      if (err instanceof TypeError) {
+        fail("Couldn't reach the server. Check your connection and retry.");
+      } else {
+        fail(err instanceof Error ? err.message : String(err));
+      }
+    } finally {
+      if (abortRef.current === controller) abortRef.current = null;
     }
   };
 
-  const handleStageUpdate = (payload: { stage: string, message?: string, data?: unknown }) => {
-    switch (payload.stage) {
-      case "researching":
-        setStage("researching");
-        break;
-      case "research_complete":
-        setStage("research_complete");
-        if (payload.data) {
-          setLocalResearch(payload.data as ResearchSummary);
-        }
-        break;
-      case "strategizing":
-        setStage("strategizing");
-        break;
-      case "complete":
-        setStage("complete");
-        if (payload.data) {
-          const { research, strategy } = payload.data as { research: ResearchSummary; strategy: StrategyBrief };
-          setLocalResearch(research);
-          setLocalStrategy(strategy);
-          setAnalysisData(research, strategy);
-        }
-        break;
-      case "error":
-        setStage("error");
-        setErrorMsg(payload.message || "An unknown error occurred.");
-        break;
-    }
+  /**
+   * Research worth reusing on a retry. When web search found nothing, a retry
+   * should search again, so empty research counts as none.
+   */
+  const reusableResearch = (research: ResearchSummary | null) =>
+    research && research.sources.length > 0 ? research : null;
+
+  /** Retry reuses research we already have, so only the strategy step runs again. */
+  const retry = () => {
+    void startStream(reusableResearch(localResearch ?? contextResearch));
   };
 
   useEffect(() => {
@@ -107,13 +174,37 @@ export function PreMeetingBrief() {
       setStage("complete");
       setLocalResearch(contextResearch);
       setLocalStrategy(contextStrategy);
-      hasStartedRef.current = true;
-    } else if (!hasStartedRef.current && setup && meetingId) {
-      hasStartedRef.current = true;
-      startStream();
+      return;
     }
+    if (!setup || !meetingId) return;
+
+    const run = getBriefRun(meetingId);
+    if (!run || run.status === "aborted") {
+      // First visit, or the last run was cut off by leaving the page: start cleanly,
+      // keeping research that already finished.
+      void startStream(reusableResearch(contextResearch));
+    } else if (run.status === "failed") {
+      setLocalResearch(contextResearch);
+      setStage("error");
+      setErrorMsg(run.error ?? "The brief could not be generated.");
+    }
+    // "running" means this page already started it; "done" is handled above.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [contextResearch, contextStrategy, setup, meetingId]);
+
+  // Leaving the page cancels the request so the server stops working on it.
+  useEffect(() => {
+    return () => {
+      const controller = abortRef.current;
+      if (!controller) return;
+      controller.abort();
+      abortRef.current = null;
+      if (meetingId && getBriefRun(meetingId)?.status === "running") {
+        setBriefRun(meetingId, { status: "aborted" });
+      }
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [meetingId]);
 
   const renderSourceCard = (src: ResearchSource) => {
     try {
@@ -165,7 +256,7 @@ export function PreMeetingBrief() {
         <div role="alert" className="mb-6 p-4 rounded-lg bg-red-950/30 border border-red-900 text-red-200">
           <h3 className="font-semibold mb-1">Analysis Failed</h3>
           <p className="text-sm text-red-400 mb-3">{errorMsg}</p>
-          <button onClick={startStream} className="px-4 py-2 bg-red-900/50 hover:bg-red-900/80 rounded text-sm transition-colors">
+          <button onClick={retry} className="px-4 py-2 bg-red-900/50 hover:bg-red-900/80 rounded text-sm transition-colors">
             Retry Generation
           </button>
         </div>
@@ -212,7 +303,7 @@ export function PreMeetingBrief() {
 
       {localStrategy && (
         <div className="animate-in fade-in slide-in-from-bottom-4 duration-500 pb-10">
-          {!localStrategy.situationAnalysis?.includes("[ERROR:") && <CheatSheet setup={setup} strategy={localStrategy} />}
+          <CheatSheet setup={setup} strategy={localStrategy} />
 
           <h3 className="text-sm font-bold text-neutral-500 uppercase tracking-wider mb-4 mt-8">Strategic Playbook</h3>
           
@@ -280,15 +371,6 @@ export function PreMeetingBrief() {
 
           {localResearch && renderSection("Key Findings & Sources", <KeyFindings research={localResearch} />)}
 
-          {localStrategy.situationAnalysis?.includes("[ERROR:") && (
-            <div className="mt-8 p-4 rounded-lg bg-red-950/30 border border-red-900 text-red-200">
-              <h3 className="font-semibold mb-1">Strategy Generation Failed</h3>
-              <p className="text-sm text-red-400 mb-3">The AI provider was overwhelmed. The strategy was not saved.</p>
-              <button onClick={startStream} className="px-4 py-2 bg-red-900/50 hover:bg-red-900/80 rounded text-sm transition-colors">
-                Retry Generation
-              </button>
-            </div>
-          )}
           
         </div>
       )}

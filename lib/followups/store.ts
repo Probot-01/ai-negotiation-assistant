@@ -3,12 +3,14 @@
  *
  * Follow-ups from each meeting's recap (what we owe them, what they owe us, and by when), kept
  * at data/followups/<meetingId>.json so they can be ticked off and chased after the meeting.
- * Deleting a meeting's data or its retention period running out removes the file too.
+ * Deleting a meeting's data or its retention period running out removes the file too, and
+ * nothing is written for a deleted meeting afterwards (lib/privacy/tombstones.ts).
  */
 import fs from "fs";
 import path from "path";
 import { randomUUID } from "crypto";
 import { meetingDataPath } from "@/lib/security/meetingId";
+import { assertMeetingNotDeleted } from "@/lib/privacy/tombstones";
 import type { ActionItem } from "@/types/recap";
 import type { FollowUp, FollowUpStatus } from "@/types/followup";
 
@@ -17,7 +19,9 @@ export type { FollowUp, FollowUpStatus };
 const SUBDIR = "followups";
 const DATE = /^\d{4}-\d{2}-\d{2}$/;
 
-const keyOf = (task: string) => task.trim().toLowerCase().replace(/\s+/g, " ");
+const normalise = (task: string) => task.trim().toLowerCase().replace(/\s+/g, " ");
+/** The same task for the same side is the same follow-up across recap regenerations. */
+const keyOf = (side: FollowUp["side"], task: string) => `${side}:${normalise(task)}`;
 
 export function readFollowUps(meetingId: string): FollowUp[] {
   const filePath = meetingDataPath(SUBDIR, meetingId);
@@ -30,15 +34,18 @@ export function readFollowUps(meetingId: string): FollowUp[] {
   }
 }
 
+/** Throws MeetingDeletedError for a deleted meeting, so a late write can't bring it back. */
 function writeFollowUps(meetingId: string, items: FollowUp[]): void {
+  assertMeetingNotDeleted(meetingId);
   const filePath = meetingDataPath(SUBDIR, meetingId);
   fs.mkdirSync(path.dirname(filePath), { recursive: true });
   fs.writeFileSync(filePath, JSON.stringify(items, null, 2), "utf8");
 }
 
 /**
- * Replaces a meeting's follow-ups with the recap's action items. Regenerating a recap keeps
- * the id and done tick of any task that is still there.
+ * Merges the recap's action items into a meeting's follow-ups. An item matching an existing
+ * follow-up (same side, same task ignoring case and spacing) keeps its id, status and done
+ * tick; new items are added; old ones the recap no longer lists are dropped unless done.
  */
 export function saveFollowUpsFromRecap(
   meetingId: string,
@@ -46,26 +53,36 @@ export function saveFollowUpsFromRecap(
   actionItems: ActionItem[],
   now: Date = new Date()
 ): FollowUp[] {
-  const previous = new Map(readFollowUps(meetingId).map(f => [keyOf(f.task), f]));
+  const existing = readFollowUps(meetingId);
+  const previous = new Map(existing.map(f => [keyOf(f.side, f.task), f]));
   const seen = new Set<string>();
   const items: FollowUp[] = [];
   for (const item of actionItems) {
     const task = item.task?.trim();
-    if (!task || seen.has(keyOf(task))) continue;
-    seen.add(keyOf(task));
-    const prev = previous.get(keyOf(task));
+    const side = item.side === "them" ? "them" : "us";
+    if (!task || seen.has(keyOf(side, task))) continue;
+    seen.add(keyOf(side, task));
+    const prev = previous.get(keyOf(side, task));
     items.push({
       id: prev?.id ?? randomUUID(),
       meetingId,
       meetingName,
       task,
       owner: item.owner?.trim() ?? "",
-      side: item.side === "them" ? "them" : "us",
+      side,
       dueDate: item.dueDate && DATE.test(item.dueDate) ? item.dueDate : "",
       status: prev?.status ?? "open",
       createdAt: prev?.createdAt ?? now.toISOString(),
       ...(prev?.doneAt ? { doneAt: prev.doneAt } : {}),
     });
+  }
+  // Done ones stay even when the new recap no longer mentions them.
+  for (const prev of existing) {
+    const key = keyOf(prev.side, prev.task);
+    if (prev.status === "done" && !seen.has(key)) {
+      seen.add(key);
+      items.push(prev);
+    }
   }
   writeFollowUps(meetingId, items);
   return items;

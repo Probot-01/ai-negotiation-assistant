@@ -46,6 +46,33 @@ describe("follow-up store", () => {
     expect(again[1].status).toBe("open");
   });
 
+  it("merges a regenerated recap: matches keep id and tick, new ones are added, only open ones are dropped", () => {
+    const [quote, call, deck] = store.saveFollowUpsFromRecap("m-1", "Renewal", [
+      { task: "Send the quote", owner: "Priya", side: "them" },
+      { task: "Book the next call", owner: "Us", side: "us" },
+      { task: "Share the deck", owner: "Us", side: "us" },
+    ], at);
+    store.setFollowUpStatus("m-1", quote.id, "done", at);
+    store.setFollowUpStatus("m-1", deck.id, "done", at);
+
+    const again = store.saveFollowUpsFromRecap("m-1", "Renewal", [
+      { task: "  send THE quote ", owner: "Priya", side: "them", dueDate: "2026-10-20" },
+      { task: "Send the quote", owner: "Us", side: "us" },
+      { task: "Draft the SLA", owner: "Us", side: "us" },
+    ]);
+    expect(again).toHaveLength(4);
+    // Same side and text: same follow-up, still done, with the new due date.
+    expect(again[0]).toMatchObject({ id: quote.id, status: "done", dueDate: "2026-10-20" });
+    // Same text for the other side is a different follow-up.
+    expect(again[1]).toMatchObject({ side: "us", status: "open" });
+    expect(again[1].id).not.toBe(quote.id);
+    expect(again[2]).toMatchObject({ task: "Draft the SLA", status: "open" });
+    // The done one the recap no longer lists stays; the open one is dropped.
+    expect(again[3]).toMatchObject({ id: deck.id, status: "done" });
+    expect(again.some(f => f.id === call.id)).toBe(false);
+    expect(store.readFollowUps("m-1")).toEqual(again);
+  });
+
   it("ticks off and reopens, and returns null for an unknown id", () => {
     const [item] = store.saveFollowUpsFromRecap("m-1", "Renewal", [{ task: "Send the quote", owner: "Priya", side: "them" }], at);
     expect(store.setFollowUpStatus("m-1", item.id, "done", at)).toMatchObject({ status: "done", doneAt: at.toISOString() });

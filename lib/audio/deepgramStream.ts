@@ -46,6 +46,8 @@ export interface DeepgramStreamOptions {
   /** Audio kept while disconnected; the oldest is dropped past this. ~60 s of 2-channel 16 kHz audio. */
   maxBufferBytes?: number;
   backoffMs?: (attempt: number) => number;
+  /** Longest stop() waits for Deepgram's last results before closing anyway. */
+  closeTimeoutMs?: number;
 }
 
 const OPEN = 1;
@@ -58,6 +60,7 @@ export class DeepgramStream {
   private attempts = 0;
   private everOpened = false;
   private stopped = false;
+  private stopping: Promise<void> | null = null;
   private keepAliveTimer: ReturnType<typeof setInterval> | null = null;
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
 
@@ -83,23 +86,66 @@ export class DeepgramStream {
     }
   }
 
-  stop(): void {
+  /**
+   * Stops for good. Asks Deepgram to finalize what it has heard (CloseStream) and keeps reporting
+   * results until it closes the socket or sends its closing Metadata, at most closeTimeoutMs, so
+   * the last words before Stop aren't lost. Resolves once the socket is closed.
+   */
+  stop(): Promise<void> {
+    if (this.stopping) return this.stopping;
     this.stopped = true;
     this.clearTimers();
     const ws = this.ws;
     this.ws = null;
     this.buffer = [];
     this.bufferedBytes = 0;
-    if (ws) {
+
+    const close = () => {
       try {
-        // Ask Deepgram to finalize what it has before closing.
-        if (ws.readyState === OPEN) ws.send(JSON.stringify({ type: "CloseStream" }));
-        ws.close(1000, "client stop");
+        ws?.close(1000, "client stop");
       } catch {
         /* already closed */
       }
+    };
+    if (!ws || ws.readyState !== OPEN) {
+      close();
+      this.opts.onStateChange("closed");
+      return Promise.resolve();
     }
-    this.opts.onStateChange("closed");
+
+    this.stopping = new Promise<void>(resolve => {
+      let done = false;
+      const finish = () => {
+        if (done) return;
+        done = true;
+        clearTimeout(timer);
+        ws.onmessage = null;
+        ws.onclose = null;
+        close();
+        this.stopping = null;
+        this.opts.onStateChange("closed");
+        resolve();
+      };
+      const timer = setTimeout(finish, this.opts.closeTimeoutMs ?? 2000);
+      const handleMessage = ws.onmessage;
+      ws.onmessage = (ev) => {
+        handleMessage?.(ev);
+        if (typeof ev.data === "string" && ev.data.includes('"Metadata"')) {
+          try {
+            if (JSON.parse(ev.data).type === "Metadata") finish();
+          } catch {
+            /* not JSON */
+          }
+        }
+      };
+      ws.onclose = finish;
+      try {
+        ws.send(JSON.stringify({ type: "CloseStream" }));
+      } catch {
+        finish();
+      }
+    });
+    return this.stopping;
   }
 
   private async connect(): Promise<void> {
@@ -170,7 +216,7 @@ export class DeepgramStream {
     // A connection that never opened is most likely a bad key or blocked network: fail fast.
     const max = this.everOpened ? this.opts.maxReconnectAttempts ?? 6 : 2;
     if (this.attempts > max) {
-      this.stop();
+      void this.stop();
       this.opts.onFatal(
         this.everOpened
           ? "Lost the connection to the transcription service and couldn't reconnect."

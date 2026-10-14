@@ -68,7 +68,7 @@ Copy `.env.example` to `.env.local` and fill it in. Everything is read on the se
 | Variable | Required | Purpose |
 |---|---|---|
 | `ANTHROPIC_API_KEY` | Yes | Claude, for every AI step. [console.anthropic.com](https://console.anthropic.com/settings/keys) |
-| `TAVILY_API_KEY` | Yes | Web research. [app.tavily.com](https://app.tavily.com) |
+| `TAVILY_API_KEY` | No | Web research; without it the brief has no web sources. [app.tavily.com](https://app.tavily.com) |
 | `DEEPGRAM_API_KEY` | Yes | Live transcription. Must be an Admin or Owner key, because the server uses it to mint 10-minute keys for the browser. [console.deepgram.com](https://console.deepgram.com) |
 | `DEEPGRAM_PROJECT_ID` | No | Deepgram project for the temporary keys. |
 | `APP_ACCESS_PASSWORD` | In production | The login password. If unset, the app is open in local dev and refuses all access in production. |
@@ -77,6 +77,8 @@ Copy `.env.example` to `.env.local` and fill it in. Everything is read on the se
 | `MEETING_COST_CAP_USD` | No | Stop Claude calls for a meeting after it has spent this much. |
 | `LOG_LEVEL` | No | `debug`, `info` (default), `warn` or `error`. Logs are one JSON object per line. |
 | `RATE_LIMIT_DISABLED` | No | Set to `1` to turn off the per-IP API rate limit, for load tests. |
+| `TRUST_PROXY_HOPS` | No | Proxies in front of the app that add to `X-Forwarded-For`. Default `0` ignores the header; use `1` behind one reverse proxy or on Railway. |
+| `COOKIE_SECURE` | No | The login cookie is HTTPS-only in production. Set `false` only to try the app over plain HTTP. |
 
 ### Install and run
 
@@ -95,7 +97,7 @@ chroma run --host localhost --port 8000
 npm run dev
 ```
 
-Open http://localhost:3000. If ChromaDB isn't running, document search is skipped and the rest of the flow still works.
+Open http://localhost:3000. If ChromaDB isn't running, document search is skipped and the rest of the flow still works, except deleting a meeting: delete waits until ChromaDB confirms the meeting's search index is gone.
 
 ### Scripts
 
@@ -105,6 +107,8 @@ Open http://localhost:3000. If ChromaDB isn't running, document search is skippe
 | `npm run build` / `npm start` | Production build and server |
 | `npm test` | Run the Vitest suite in `tests/` |
 | `npm run lint` | ESLint (Next.js rules) |
+| `npm run test:e2e` | Playwright browser tests in `e2e/`, with Claude, Deepgram, Tavily and ChromaDB faked |
+| `npm run eval` | Live-coach evaluation against the real Claude API (costs money; writes `evals/results/`) |
 
 ---
 
@@ -121,8 +125,14 @@ Open http://localhost:3000. If ChromaDB isn't running, document search is skippe
 ## Known limitations
 
 - **Single user.** One shared password; no accounts or teams.
-- **Storage is local.** JSON files under `data/` and live session state in memory don't suit serverless or multi-instance hosting. A real database is the next step.
+- **Storage is local.** JSON files under `data/`, ChromaDB, and live session state in memory. Run one server with a persistent disk; serverless and multi-instance hosting don't fit. See `docs/DEPLOY.md`.
 - **Only the current meeting lives in the browser.** Starting a new setup replaces the previous one. Past meetings only appear on the home page once you've logged an outcome.
 - **Chrome only** for tab audio capture.
 - **Speaker labels** come from Deepgram diarization. Choose which speaker is you on the live screen.
 - **Reranking uses Claude**, not a dedicated cross-encoder, which costs more at high volume.
+
+---
+
+## License
+
+MIT. See [LICENSE](LICENSE).

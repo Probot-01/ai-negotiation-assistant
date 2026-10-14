@@ -1,3 +1,5 @@
+import { clientIp } from "./clientIp";
+
 /**
  * Slows down password guessing: after MAX_FAILURES wrong passwords from one client within
  * WINDOW_MS, further attempts are refused until the window passes. In memory, so it resets
@@ -30,7 +32,7 @@ export function clearLoginFailures(key: string): void {
   failures.delete(key);
 }
 
-/** Best-effort client identity: the first X-Forwarded-For hop when behind a proxy, else one shared bucket. */
-export function clientKey(headers: Headers): string {
-  return headers.get("x-forwarded-for")?.split(",")[0]?.trim() || headers.get("x-real-ip") || "local";
+/** The client address for the lockout; see clientIp for when X-Forwarded-For is trusted. */
+export function clientKey(headers: Headers, ip?: string): string {
+  return clientIp(headers, ip);
 }

@@ -34,11 +34,15 @@ export async function POST(req: NextRequest) {
   }
 }
 
-/** The consent log for one meeting, for the user's own records. */
+/**
+ * The consent log for one meeting, for the user's own records. `consented` tells the live page
+ * that consent was already confirmed, so it isn't asked again after a refresh.
+ */
 export async function GET(req: NextRequest) {
   const meetingId = new URL(req.url).searchParams.get("meetingId");
   if (!isValidMeetingId(meetingId)) {
     return NextResponse.json({ error: "Missing or invalid meetingId" }, { status: 400 });
   }
-  return NextResponse.json({ records: readConsentLog(meetingId) });
+  const records = readConsentLog(meetingId);
+  return NextResponse.json({ consented: records.length > 0, records });
 }

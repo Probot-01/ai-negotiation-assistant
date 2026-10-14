@@ -1,5 +1,6 @@
 import { NextRequest, NextResponse } from "next/server";
 import { ingestDocument } from "@/lib/rag/retrieve";
+import { stableId } from "@/lib/rag/chunker";
 import { extractEntities } from "@/lib/rag/entityExtractor";
 import { addEntities } from "@/lib/db/knowledgeGraph";
 import { IngestPayloadSchema } from "@/lib/validation/schemas";
@@ -22,15 +23,17 @@ export async function POST(req: NextRequest) {
     }
 
     const { meetingId, text, sourceType, sourceMetadata } = parsed.data;
-    const sourceId = crypto.randomUUID();
+    // Derived from the content, so uploading the same document again overwrites its chunks.
+    const sourceId = stableId(meetingId, sourceType, text);
 
     // Run RAG chunking and Knowledge Graph extraction in parallel
     const [chunksCreated, entitiesFound] = await withMeeting(meetingId, () => Promise.all([
       // 1. Core RAG pipeline (chunk + embed + store)
+      // sourceId and sourceType go last so client metadata can never override them.
       ingestDocument(meetingId, text, {
+        ...sourceMetadata,
         sourceId,
         sourceType,
-        ...sourceMetadata,
       }),
       
       // 2. Knowledge Graph enhancement

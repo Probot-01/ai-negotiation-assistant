@@ -7,6 +7,18 @@
 export const SESSION_COOKIE = "negoiq_session";
 export const SESSION_MAX_AGE_SECONDS = 60 * 60 * 24 * 30; // 30 days
 
+/**
+ * Whether the session cookie is marked Secure. On by default in production, where the
+ * app should sit behind HTTPS; COOKIE_SECURE=false allows a first run over plain HTTP,
+ * where browsers silently drop Secure cookies and login loops back to /login.
+ */
+export function secureCookies(env: Record<string, string | undefined> = process.env): boolean {
+  const flag = env.COOKIE_SECURE?.trim().toLowerCase();
+  if (flag === "false" || flag === "0") return false;
+  if (flag === "true" || flag === "1") return true;
+  return env.NODE_ENV === "production";
+}
+
 export function getAccessPassword(): string | undefined {
   const value = process.env.APP_ACCESS_PASSWORD;
   return value && value.length > 0 ? value : undefined;

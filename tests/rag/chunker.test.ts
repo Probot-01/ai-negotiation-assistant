@@ -11,7 +11,7 @@ describe("chunkDocument", () => {
     expect(chunks).toHaveLength(1);
     expect(chunks[0].text).toBe("Short text. Another sentence.");
     expect(chunks[0].metadata).toEqual({ ...meta, entityIds: [] });
-    expect(chunks[0].id).toMatch(/^[0-9a-f-]{36}$/);
+    expect(chunks[0].id).toMatch(/^[0-9a-f]{32}$/);
   });
 
   it("splits long text near 300 tokens and overlaps the last two sentences", () => {
@@ -46,6 +46,28 @@ describe("chunkDocument", () => {
     const chunks = chunkDocument(Array.from({ length: 80 }, (_, i) => sentence(i)).join(" "), meta);
     expect(new Set(chunks.map((c) => c.id)).size).toBe(chunks.length);
   });
+
+  it("gives the same ids when the same text is chunked again, and different ids for another meeting or source", () => {
+    const text = Array.from({ length: 80 }, (_, i) => sentence(i)).join(" ");
+    const ids = chunkDocument(text, meta, "m-1").map((c) => c.id);
+    expect(chunkDocument(text, meta, "m-1").map((c) => c.id)).toEqual(ids);
+    expect(chunkDocument(text, meta, "m-2").map((c) => c.id)).not.toContain(ids[0]);
+    expect(chunkDocument(text, { ...meta, sourceId: "src-2" }, "m-1").map((c) => c.id)).not.toContain(ids[0]);
+  });
+
+  it("splits text without punctuation by length at word boundaries", () => {
+    const tokens = Array.from({ length: 1000 }, (_, i) => `cell${i}`);
+    const chunks = chunkDocument(tokens.join(" "), meta);
+    expect(chunks.length).toBeGreaterThanOrEqual(4);
+    for (const chunk of chunks) expect(words(chunk.text) * 1.3).toBeLessThanOrEqual(300);
+    expect(chunks.flatMap((c) => c.text.split(" "))).toEqual(tokens);
+  });
+
+  it("does not overlap so much that a chunk goes over the target", () => {
+    const longSentence = (i: number) => `Clause ${i} ` + "term ".repeat(150).trim() + ".";
+    const chunks = chunkDocument(Array.from({ length: 6 }, (_, i) => longSentence(i)).join(" "), meta);
+    for (const chunk of chunks) expect(words(chunk.text) * 1.3).toBeLessThanOrEqual(300);
+  });
 });
 
 describe("chunkBySemanticBreaks", () => {
@@ -55,6 +77,16 @@ describe("chunkBySemanticBreaks", () => {
     expect(chunks.length).toBeGreaterThan(1);
     const rejoined = chunks.flatMap((c) => c.text.split("\n\n"));
     expect(rejoined).toEqual(paragraphs);
+  });
+
+  it("splits a paragraph over the target, even with no punctuation (tables, OCR)", () => {
+    const table = Array.from({ length: 200 }, (_, i) => `row${i} 10 20 30`).join(" ");
+    const text = ["Intro paragraph.", table, "Closing paragraph."].join("\n\n");
+    const chunks = chunkBySemanticBreaks(text, meta, "m-1");
+    expect(chunks.length).toBeGreaterThan(3);
+    for (const chunk of chunks) expect(words(chunk.text) * 1.3).toBeLessThanOrEqual(300);
+    expect(chunks.map((c) => c.text).join(" ").split(/\s+/)).toEqual(text.split(/\s+/));
+    expect(chunkBySemanticBreaks(text, meta, "m-1").map((c) => c.id)).toEqual(chunks.map((c) => c.id));
   });
 
   it("falls back to sentence chunking without paragraph breaks", () => {

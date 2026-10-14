@@ -9,7 +9,18 @@ type EnvSource = Record<string, string | undefined>;
 export const REQUIRED_ENV = ["ANTHROPIC_API_KEY", "DEEPGRAM_API_KEY", "APP_ACCESS_PASSWORD"] as const;
 
 /** Features degrade without these, but the app still runs. */
-export const OPTIONAL_ENV = ["TAVILY_API_KEY", "DEEPGRAM_PROJECT_ID", "CHROMA_HOST", "CHROMA_PORT"] as const;
+export const OPTIONAL_ENV = [
+  "TAVILY_API_KEY",
+  "DEEPGRAM_PROJECT_ID",
+  "CHROMA_HOST",
+  "CHROMA_PORT",
+  "MEETING_RETENTION_DAYS",
+  "MEETING_COST_CAP_USD",
+  "TRUST_PROXY_HOPS",
+  "COOKIE_SECURE",
+  "LOG_LEVEL",
+  "RATE_LIMIT_DISABLED",
+] as const;
 
 export interface EnvReport {
   ok: boolean;
@@ -29,11 +40,34 @@ export function checkEnv(env: EnvSource = process.env): EnvReport {
   if (isSet(port) && !/^\d{1,5}$/.test(port!.trim())) {
     invalid.push("CHROMA_PORT must be a port number");
   }
+  const retention = env.MEETING_RETENTION_DAYS;
+  if (isSet(retention) && !/^\d+$/.test(retention!.trim())) {
+    invalid.push("MEETING_RETENTION_DAYS must be a whole number of days (0 turns retention off)");
+  }
+  const cap = env.MEETING_COST_CAP_USD;
+  if (isSet(cap) && !(Number(cap) > 0)) {
+    invalid.push("MEETING_COST_CAP_USD must be a positive number of dollars");
+  }
+  const hops = env.TRUST_PROXY_HOPS;
+  if (isSet(hops) && !/^\d+$/.test(hops!.trim())) {
+    invalid.push("TRUST_PROXY_HOPS must be a whole number (0 when no proxy is in front of the app)");
+  }
+  const secure = env.COOKIE_SECURE?.trim().toLowerCase();
+  if (isSet(secure) && !["true", "false", "1", "0"].includes(secure!)) {
+    invalid.push("COOKIE_SECURE must be true or false");
+  }
+  const level = env.LOG_LEVEL?.trim().toLowerCase();
+  if (isSet(level) && !["debug", "info", "warn", "error"].includes(level!)) {
+    invalid.push("LOG_LEVEL must be debug, info, warn or error");
+  }
   if (isSet(env.APP_ACCESS_PASSWORD) && env.APP_ACCESS_PASSWORD!.length < 12) {
     warnings.push("APP_ACCESS_PASSWORD is shorter than 12 characters");
   }
   if (!isSet(env.TAVILY_API_KEY)) {
     warnings.push("TAVILY_API_KEY is not set, so pre-meeting research has no web search");
+  }
+  if (env.NODE_ENV === "production" && secure && ["false", "0"].includes(secure)) {
+    warnings.push("COOKIE_SECURE is off, so the login cookie is sent over plain HTTP; turn it back on once HTTPS is set up");
   }
   if (!isSet(env.CHROMA_HOST)) {
     warnings.push("CHROMA_HOST is not set, so ChromaDB is expected at localhost");

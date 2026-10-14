@@ -7,6 +7,8 @@ let POST: typeof import("@/app/api/auth/login/route").POST;
 
 beforeEach(async () => {
   vi.stubEnv("APP_ACCESS_PASSWORD", SECRET);
+  // These tests tell clients apart by X-Forwarded-For, as behind one trusted proxy.
+  vi.stubEnv("TRUST_PROXY_HOPS", "1");
   vi.useFakeTimers({ toFake: ["Date"] });
   // Skip the route's 500 ms anti-guessing delay.
   vi.spyOn(globalThis, "setTimeout").mockImplementation(((fn: () => void) => {
@@ -26,7 +28,7 @@ function login(password: string, ip = "203.0.113.7") {
     new NextRequest("http://localhost/api/auth/login", {
       method: "POST",
       body: JSON.stringify({ password }),
-      headers: { "content-type": "application/json", "x-forwarded-for": `${ip}, 10.0.0.1` },
+      headers: { "content-type": "application/json", "x-forwarded-for": `6.6.6.6, ${ip}` },
     })
   );
 }
@@ -74,9 +76,10 @@ describe("POST /api/auth/login", () => {
 });
 
 describe("clientKey", () => {
-  it("uses the first forwarded hop, then x-real-ip, then a shared bucket", () => {
-    expect(clientKey(new Headers({ "x-forwarded-for": "1.1.1.1, 2.2.2.2" }))).toBe("1.1.1.1");
-    expect(clientKey(new Headers({ "x-real-ip": "3.3.3.3" }))).toBe("3.3.3.3");
-    expect(clientKey(new Headers())).toBe("local");
+  it("ignores X-Forwarded-For with no trusted proxy, so spoofing it doesn't reset the lockout", () => {
+    vi.stubEnv("TRUST_PROXY_HOPS", "");
+    expect(clientKey(new Headers({ "x-forwarded-for": "1.1.1.1" }))).toBe("local");
+    expect(clientKey(new Headers({ "x-forwarded-for": "2.2.2.2" }))).toBe("local");
+    vi.unstubAllEnvs();
   });
 });

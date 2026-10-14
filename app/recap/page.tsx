@@ -19,6 +19,7 @@ export default function RecapPage() {
   const [recap, setRecap] = useState<MeetingRecap | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
+  const [loadingMessage, setLoadingMessage] = useState("Loading your meeting recap...");
   
   // Outcome Form State
   const [achievedGoal, setAchievedGoal] = useState<"Yes" | "Partially" | "No" | "">("");
@@ -26,6 +27,7 @@ export default function RecapPage() {
   const [whatToImprove, setWhatToImprove] = useState("");
   const [outcomeSubmitting, setOutcomeSubmitting] = useState(false);
   const [outcomeSubmitted, setOutcomeSubmitted] = useState(false);
+  const [outcomeError, setOutcomeError] = useState<string | null>(null);
   const [allowTraining, setAllowTraining] = useState(false);
 
   const [copied, setCopied] = useState(false);
@@ -34,7 +36,14 @@ export default function RecapPage() {
 
 
 
+  /** Generates the recap with Claude and saves it; also used to regenerate on purpose. */
   const generateRecap = async () => {
+    const missing = missingForGeneration();
+    if (missing) {
+      setError(missing);
+      return;
+    }
+    setLoadingMessage("Generating your meeting recap...");
     setLoading(true);
     setError(null);
     try {
@@ -76,6 +85,26 @@ export default function RecapPage() {
     }
   };
 
+  /** Why a recap can't be generated from what this browser holds, or null when it can. */
+  const missingForGeneration = (): string | null => {
+    if (!fullTranscript || fullTranscript.trim().length < 10) {
+      return "No transcript found. Please record the meeting before generating a recap.";
+    }
+    if (!strategy) return "Missing meeting data (strategy). Cannot generate recap.";
+    return null;
+  };
+
+  /** The recap saved on the server, or null when this meeting has none yet. */
+  const loadSavedRecap = async (): Promise<MeetingRecap | null> => {
+    const res = await fetch(`/api/recap?meetingId=${encodeURIComponent(meetingId ?? "")}`);
+    if (res.status === 404) return null;
+    if (!res.ok) {
+      const data = await res.json().catch(() => ({}));
+      throw new Error(data.error || "Failed to load the saved recap");
+    }
+    return res.json();
+  };
+
   useEffect(() => {
 
     if (!meetingId || !setup) {
@@ -83,21 +112,38 @@ export default function RecapPage() {
       router.push("/setup?error=missing_data");
       return;
     }
-    
-    if (!fullTranscript || fullTranscript.trim().length < 10) {
-      console.error('[Recap] Transcript is empty in context');
-      setError("No transcript found. Please record the meeting before generating a recap.");
-      setLoading(false);
-      return;
-    }
 
-    if (!strategy) {
-      setError("Missing meeting data (strategy). Cannot generate recap.");
-      setLoading(false);
-      return;
-    }
+    // Show the saved recap when there is one, so a refresh doesn't pay for (and change) a new one.
+    let cancelled = false;
+    (async () => {
+      setLoading(true);
+      setError(null);
+      let saved: MeetingRecap | null = null;
+      try {
+        saved = await loadSavedRecap();
+      } catch (err) {
+        console.error('[Recap] Could not load the saved recap; generating instead', err);
+      }
+      if (cancelled) return;
+      if (saved) {
+        setRecap(saved);
+        setFollowUps(Array.isArray(saved.followUps) ? saved.followUps : []);
+        setLoading(false);
+        return;
+      }
 
-    generateRecap();
+      const missing = missingForGeneration();
+      if (missing) {
+        console.error('[Recap]', missing);
+        setError(missing);
+        setLoading(false);
+        return;
+      }
+      generateRecap();
+    })();
+    return () => {
+      cancelled = true;
+    };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [meetingId, setup, fullTranscript, strategy, commitments]);
 
@@ -147,7 +193,11 @@ ${recap.nextSteps.map(s => `- ${s}`).join("\n")}
 
   const handleCalendarDownload = () => {
     if (datedItems.length === 0) return;
-    const ics = buildActionItemsIcs(datedItems, `${setup?.meetingTopic ?? "Meeting"} with ${setup?.counterpartyCompany ?? "counterparty"}`);
+    const ics = buildActionItemsIcs(
+      datedItems,
+      `${setup?.meetingTopic ?? "Meeting"} with ${setup?.counterpartyCompany ?? "counterparty"}`,
+      meetingId ?? "meeting"
+    );
     const url = URL.createObjectURL(new Blob([ics], { type: "text/calendar" }));
     const a = document.createElement("a");
     a.href = url;
@@ -174,15 +224,21 @@ ${recap.nextSteps.map(s => `- ${s}`).join("\n")}
     if (!achievedGoal || !meetingId) return;
 
     setOutcomeSubmitting(true);
+    setOutcomeError(null);
     try {
-      await fetch("/api/outcome", {
+      const res = await fetch("/api/outcome", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ meetingId, achievedGoal, finalOutcome, whatToImprove, setup, strategy, recap, allowTraining })
       });
+      if (!res.ok) {
+        const data = await res.json().catch(() => ({}));
+        throw new Error(data.error || `The server answered ${res.status}.`);
+      }
       setOutcomeSubmitted(true);
     } catch (err) {
       console.error(err);
+      setOutcomeError(err instanceof Error ? err.message : "Could not save the outcome.");
     } finally {
       setOutcomeSubmitting(false);
     }
@@ -210,7 +266,7 @@ ${recap.nextSteps.map(s => `- ${s}`).join("\n")}
           {/* Loading Indicator */}
           <div className="flex flex-col items-center gap-4 mt-8">
             <div className="w-10 h-10 border-4 border-indigo-500 border-t-transparent rounded-full animate-spin"></div>
-            <p className="text-xl font-medium text-indigo-400">Generating your meeting recap...</p>
+            <p className="text-xl font-medium text-indigo-400">{loadingMessage}</p>
           </div>
         </div>
       </div>
@@ -506,9 +562,18 @@ ${recap.nextSteps.map(s => `- ${s}`).join("\n")}
                 <input type="checkbox" checked={allowTraining} onChange={e => setAllowTraining(e.target.checked)} className="mt-0.5 accent-blue-500" />
                 <span>
                   Use this outcome to improve future recommendations. It includes your setup, strategy and recap.{" "}
-                  <span className="text-neutral-500">Optional; without it the outcome is only kept with this meeting.</span>
+                  <span className="text-neutral-500">
+                    Optional. Either way the outcome is kept with this meeting and shown in later meetings with the same company;
+                    this box only decides whether it is also used to improve recommendations.
+                  </span>
                 </span>
               </label>
+
+              {outcomeError && (
+                <p role="alert" className="text-sm text-red-400">
+                  The outcome was not saved: {outcomeError} Try again.
+                </p>
+              )}
 
               <div className="flex justify-end pt-2">
                 <button type="submit" disabled={!achievedGoal || outcomeSubmitting} className="bg-blue-600 hover:bg-blue-500 disabled:opacity-50 text-white font-bold py-3 px-8 rounded-lg transition-colors">
@@ -523,6 +588,15 @@ ${recap.nextSteps.map(s => `- ${s}`).join("\n")}
         <div className="flex justify-center gap-4 pt-12">
           <button onClick={handleDownload} className="px-6 py-3 bg-neutral-800 hover:bg-neutral-700 text-white rounded-xl font-bold transition-colors">
             Download Full Recap
+          </button>
+          {/* Reruns Claude on the transcript; ticked-off follow-ups stay ticked. */}
+          <button
+            onClick={generateRecap}
+            disabled={missingForGeneration() !== null}
+            title={missingForGeneration() ?? "Generate this recap again from the transcript"}
+            className="px-6 py-3 bg-neutral-800 hover:bg-neutral-700 disabled:opacity-50 text-white rounded-xl font-bold transition-colors"
+          >
+            Regenerate recap
           </button>
           <button onClick={() => { clearMeetingData(); router.push("/setup"); }} className="px-6 py-3 bg-neutral-200 hover:bg-white text-black rounded-xl font-bold transition-colors shadow-[0_0_15px_rgba(255,255,255,0.3)]">
             Start New Meeting

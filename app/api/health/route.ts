@@ -1,5 +1,6 @@
 import { NextRequest, NextResponse } from "next/server";
 import { checkEnv } from "@/lib/env";
+import { chromaConnection } from "@/lib/db/vectorStore";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -7,7 +8,8 @@ export const dynamic = "force-dynamic";
 const CHROMA_TIMEOUT_MS = 2000;
 
 async function chromaReachable(): Promise<boolean> {
-  const base = `http://${process.env.CHROMA_HOST ?? "localhost"}:${process.env.CHROMA_PORT ?? "8000"}`;
+  const { host, port, ssl } = chromaConnection();
+  const base = `${ssl ? "https" : "http"}://${host}:${port}`;
   try {
     const res = await fetch(`${base}/api/v2/heartbeat`, {
       signal: AbortSignal.timeout(CHROMA_TIMEOUT_MS),

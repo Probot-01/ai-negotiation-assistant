@@ -15,6 +15,13 @@ import type { WalkAwayLimit } from "@/lib/agents/walkAwayTripwire";
 export interface LiveSession {
   conversationState: ConversationState;
   cachedSystemPrompt: ReturnType<typeof buildCachedSystemPrompt>;
+  /**
+   * Whether cachedSystemPrompt includes a strategy brief. Live capture can start before the brief
+   * finishes; the browser keeps sending the plan until this is true and the prompt is rebuilt once.
+   */
+  hasStrategy: boolean;
+  /** Mic-only speaker mapping the stored turns were labeled with (see ConversationState.relabelUs). */
+  speaker0Is?: "me" | "them";
   lastAnalysisAt: number;
   lastSeenAt: number;
   analysisInFlight: boolean;
@@ -32,6 +39,8 @@ export interface LiveSession {
   recentInsights: string[];
   /** The user's thumbs up/down on tips so far, so the coach can adjust. */
   feedback: { text: string; vote: "up" | "down" }[];
+  /** Streamed analyses that failed in a row; their batch is pending and retried by the server. */
+  failedAnalyses: number;
   /** Pending server-scheduled analysis (streaming mode). */
   analysisTimer: ReturnType<typeof setTimeout> | null;
   /** Insights produced while no stream was open; returned by the next POST instead. */

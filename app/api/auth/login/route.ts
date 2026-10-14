@@ -5,6 +5,7 @@ import {
   createSessionToken,
   getAccessPassword,
   passwordMatches,
+  secureCookies,
 } from "@/lib/security/session";
 import { clearLoginFailures, clientKey, loginRetryAfterMs, recordLoginFailure } from "@/lib/security/loginRateLimit";
 
@@ -16,7 +17,7 @@ export async function POST(req: NextRequest) {
     return NextResponse.json({ error: "APP_ACCESS_PASSWORD is not set" }, { status: 503 });
   }
 
-  const client = clientKey(req.headers);
+  const client = clientKey(req.headers, req.ip);
   const retryAfterMs = loginRetryAfterMs(client);
   if (retryAfterMs > 0) {
     return NextResponse.json(
@@ -40,7 +41,7 @@ export async function POST(req: NextRequest) {
   res.cookies.set(SESSION_COOKIE, await createSessionToken(secret), {
     httpOnly: true,
     sameSite: "lax",
-    secure: process.env.NODE_ENV === "production",
+    secure: secureCookies(),
     path: "/",
     maxAge: SESSION_MAX_AGE_SECONDS,
   });

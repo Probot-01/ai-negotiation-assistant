@@ -1,7 +1,7 @@
 /* eslint-disable @typescript-eslint/no-require-imports */
 import { NextRequest, NextResponse } from "next/server";
 import { logger } from "@/lib/observability/logger";
-const pdfParse = require("pdf-parse");
+const { PDFParse } = require("pdf-parse");
 const mammoth = require("mammoth");
 
 export const runtime = "nodejs";
@@ -59,7 +59,12 @@ export async function POST(req: NextRequest) {
     let text = "";
 
     if (kind === "pdf") {
-      text = (await pdfParse(buffer)).text;
+      const parser = new PDFParse({ data: buffer });
+      try {
+        text = (await parser.getText({ pageJoiner: "" })).text;
+      } finally {
+        await parser.destroy();
+      }
     } else if (kind === "docx") {
       text = (await mammoth.extractRawText({ buffer })).value;
     } else {

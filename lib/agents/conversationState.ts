@@ -32,6 +32,21 @@ export class ConversationState {
     });
   }
 
+  /**
+   * Mic-only capture labels one diarized voice as us and the rest as them. When the user says a
+   * different voice is them, moves the stored turns over: `fromVoice` (us until now) becomes a
+   * voice on their side and `toVoice` becomes us. The compressed summary can't be relabeled.
+   */
+  relabelUs(fromVoice: string, toVoice: string): void {
+    if (fromVoice === toVoice) return;
+    this.recentTurns = this.recentTurns.map(turn => {
+      const voice = turn.speaker === 'us' ? fromVoice : turn.voice;
+      if (voice === undefined) return turn;
+      const { text, timestamp } = turn;
+      return voice === toVoice ? { speaker: 'us', text, timestamp } : { speaker: 'them', text, timestamp, voice };
+    });
+  }
+
   /** "US: ..." or "THEM: ...", with the person's name when the user gave one: "THEM (Priya, CFO): ...". */
   formatTurn(turn: Pick<Turn, 'speaker' | 'text' | 'voice'>): string {
     const name = turn.speaker === 'them' && turn.voice !== undefined ? this.speakerNames[turn.voice] : undefined;

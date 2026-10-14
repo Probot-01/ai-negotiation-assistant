@@ -1,5 +1,5 @@
 import { NextRequest } from "next/server";
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { checkRateLimit, clientKey, rateLimitRuleFor, resetRateLimits } from "@/lib/security/rateLimit";
 import { middleware } from "@/middleware";
 
@@ -12,6 +12,10 @@ describe("rateLimitRuleFor", () => {
     expect(rateLimitRuleFor("/api/rehearsal/reply", "POST")?.bucket).toBe("api");
     expect(rateLimitRuleFor("/api/usage", "GET")).toBeNull();
     expect(rateLimitRuleFor("/meeting", "GET")).toBeNull();
+  });
+
+  it("limits the Deepgram token route even though it is a GET", () => {
+    expect(rateLimitRuleFor("/api/deepgram/token", "GET")).toEqual({ bucket: "deepgram", limit: 30, windowMs: 60_000 });
   });
 });
 
@@ -36,15 +40,23 @@ describe("checkRateLimit", () => {
 });
 
 describe("clientKey", () => {
-  it("prefers the first forwarded hop", () => {
-    const h = new Headers({ "x-forwarded-for": "1.2.3.4, 10.0.0.1", "x-real-ip": "9.9.9.9" });
-    expect(clientKey(h)).toBe("1.2.3.4");
-    expect(clientKey(new Headers({ "x-real-ip": "9.9.9.9" }))).toBe("9.9.9.9");
-    expect(clientKey(new Headers())).toBe("local");
+  it("uses the platform IP when there is one", () => {
+    expect(clientKey(new Headers({ "x-forwarded-for": "6.6.6.6" }), "1.2.3.4")).toBe("1.2.3.4");
+  });
+
+  it("ignores client-set forwarding headers unless a proxy is trusted", () => {
+    vi.stubEnv("TRUST_PROXY_HOPS", "");
+    const h = new Headers({ "x-forwarded-for": "6.6.6.6", "x-real-ip": "9.9.9.9" });
+    expect(clientKey(h)).toBe("local");
+    vi.unstubAllEnvs();
   });
 });
 
 describe("middleware rate limiting", () => {
+  // Clients are told apart by X-Forwarded-For, as behind one trusted proxy.
+  beforeEach(() => vi.stubEnv("TRUST_PROXY_HOPS", "1"));
+  afterEach(() => vi.unstubAllEnvs());
+
   function login(ip: string) {
     return new NextRequest(new URL("/api/auth/login", "http://localhost:3000"), {
       method: "POST",

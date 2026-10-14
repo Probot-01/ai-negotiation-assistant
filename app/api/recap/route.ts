@@ -8,7 +8,9 @@ import type { StrategyBrief } from "@/types/strategy";
 import type { Commitment } from "@/types/commitment";
 import { isValidMeetingId } from "@/lib/security/meetingId";
 import { UsageCapError, withMeeting } from "@/lib/observability/usage";
-import { saveFollowUpsFromRecap } from "@/lib/followups/store";
+import { readFollowUps, saveFollowUpsFromRecap } from "@/lib/followups/store";
+import { readRecap, saveRecap } from "@/lib/recap/store";
+import { MeetingDeletedError, isMeetingDeleted } from "@/lib/privacy/tombstones";
 import { z } from "zod";
 import { ConcessionSchema, DealTermSchema, PersonReadSchema, type DealOutcome } from "@/types/agents";
 
@@ -33,6 +35,26 @@ const RecapRequestSchema = z.object({
   people: z.array(PersonReadSchema).max(20).optional().default([]),
 });
 
+const deletedResponse = () =>
+  NextResponse.json({ error: "This meeting's data was deleted." }, { status: 410 });
+
+/** The meeting's saved recap with its follow-ups as they stand now, so a refresh doesn't rerun Claude. */
+export async function GET(req: NextRequest) {
+  const meetingId = req.nextUrl.searchParams.get("meetingId");
+  if (!isValidMeetingId(meetingId)) {
+    return NextResponse.json({ error: "Invalid meetingId" }, { status: 400 });
+  }
+  try {
+    const saved = readRecap(meetingId);
+    if (!saved) return NextResponse.json({ error: "No saved recap for this meeting" }, { status: 404 });
+    return NextResponse.json({ ...saved.recap, generatedAt: saved.generatedAt, followUps: readFollowUps(meetingId) });
+  } catch (error) {
+    console.error("[/api/recap] Failed to load the saved recap:", error);
+    return NextResponse.json({ error: "Failed to load the saved recap" }, { status: 500 });
+  }
+}
+
+/** Generates the recap (again, when asked to regenerate) and saves it. */
 export async function POST(req: NextRequest) {
   try {
     const parsedBody = RecapRequestSchema.safeParse(await req.json().catch(() => null));
@@ -56,8 +78,19 @@ export async function POST(req: NextRequest) {
       );
     }
 
+    if (isMeetingDeleted(meetingId)) return deletedResponse();
+
     const agent = new RecapAgent();
     const recap = await withMeeting(meetingId, () => agent.run(setup, fullTranscript, strategy, commitments, meetingDate, deal));
+    // Deleted while Claude was working: write nothing back.
+    if (isMeetingDeleted(meetingId)) return deletedResponse();
+
+    try {
+      recap.generatedAt = saveRecap(meetingId, recap).generatedAt;
+    } catch (saveErr) {
+      if (saveErr instanceof MeetingDeletedError) return deletedResponse();
+      console.error("[/api/recap] Failed to save the recap (non-fatal):", saveErr);
+    }
 
     // This enables future meetings with this same counterparty to retrieve history from this meeting via RAG — 
     // 'what did they say about budget in the last meeting?' becomes answerable.
@@ -82,10 +115,12 @@ ${fullTranscript}
     `.trim();
 
     try {
+      // A fixed sourceId, so regenerating overwrites this meeting's recap chunks instead of adding more.
       await withMeeting(meetingId, () => ingestDocument(meetingId, ingestContent, {
+        sourceId: "transcript",
         sourceType: "recap",
         sourceDate: new Date().toISOString()
-      }));
+      }, { replaceSource: true }));
     } catch (dbErr) {
       console.error("[/api/recap] Failed to ingest recap into ChromaDB (non-fatal):", dbErr);
     }
@@ -101,6 +136,7 @@ ${fullTranscript}
     return NextResponse.json(recap);
   } catch (error) {
     console.error("[/api/recap] Error:", error);
+    if (error instanceof MeetingDeletedError) return deletedResponse();
     if (error instanceof UsageCapError) {
       return NextResponse.json({ error: error.message }, { status: 402 });
     }

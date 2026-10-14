@@ -35,7 +35,7 @@ const nextConfig = {
   experimental: {
     // Runs instrumentation.ts at server start (schedules the meeting-data retention sweep).
     instrumentationHook: true,
-    serverComponentsExternalPackages: ["chromadb", "@chroma-core/default-embed", "@xenova/transformers", "onnxruntime-node"],
+    serverComponentsExternalPackages: ["chromadb", "@chroma-core/default-embed", "@xenova/transformers", "onnxruntime-node", "pdf-parse"],
   },
 
   // Basic hardening headers. The microphone is only needed by this app's own pages.

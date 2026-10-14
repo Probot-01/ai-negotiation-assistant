@@ -1,12 +1,28 @@
 "use client";
 
-import React, { createContext, useContext, useState, useEffect } from "react";
+import React, { createContext, useCallback, useContext, useState, useEffect, useRef } from "react";
 import type { MeetingSetup } from "@/types/meeting";
 import type { ResearchSummary } from "@/types/research";
 import type { StrategyBrief } from "@/types/strategy";
 import type { Commitment } from "@/types/commitment";
 import type { DealOutcome } from "@/types/agents";
 import { clearLiveSnapshots } from "@/lib/context/liveSnapshot";
+
+/**
+ * Where the pre-meeting brief pipeline is for a meeting. Kept here rather than in
+ * the brief component so leaving the page (e.g. to rehearse) and coming back does
+ * not start a second run: only an aborted run is restarted.
+ */
+export interface BriefRun {
+  status: "running" | "aborted" | "failed" | "done";
+  /** Why the run failed, shown with the Retry button. */
+  error?: string;
+}
+
+/** True for the placeholder brief the orchestrator returns when the strategy step fails. */
+export function isErrorBrief(strategy: StrategyBrief | null | undefined): boolean {
+  return !!strategy?.situationAnalysis?.includes("[ERROR:");
+}
 
 interface MeetingContextType {
   meetingId: string | null;
@@ -21,6 +37,8 @@ interface MeetingContextType {
   setAnalysisData: (research: ResearchSummary, strategy: StrategyBrief) => void;
   setRecapData: (transcript: string, commitments: Commitment[], dealOutcome?: DealOutcome) => void;
   clearMeetingData: () => void;
+  getBriefRun: (meetingId: string) => BriefRun | undefined;
+  setBriefRun: (meetingId: string, run: BriefRun) => void;
 }
 
 const MeetingContext = createContext<MeetingContextType | undefined>(undefined);
@@ -34,6 +52,12 @@ export function MeetingProvider({ children }: { children: React.ReactNode }) {
   const [commitments, setCommitments] = useState<Commitment[] | null>(null);
   const [dealOutcome, setDealOutcome] = useState<DealOutcome | null>(null);
   const [isInitialized, setIsInitialized] = useState(false);
+  // A ref, not state: the guard must update synchronously and needs no re-render.
+  const briefRuns = useRef(new Map<string, BriefRun>());
+  const getBriefRun = useCallback((id: string) => briefRuns.current.get(id), []);
+  const setBriefRun = useCallback((id: string, run: BriefRun) => {
+    briefRuns.current.set(id, run);
+  }, []);
 
   // Persist to localStorage so accidental refreshes don't lose the setup
   useEffect(() => {
@@ -57,7 +81,10 @@ export function MeetingProvider({ children }: { children: React.ReactNode }) {
       try { setResearch(JSON.parse(storedResearch)); } catch {}
     }
     if (storedStrategy) {
-      try { setStrategy(JSON.parse(storedStrategy)); } catch {}
+      try {
+        const parsed = JSON.parse(storedStrategy) as StrategyBrief;
+        if (!isErrorBrief(parsed)) setStrategy(parsed);
+      } catch {}
     }
     if (storedTranscript) {
       setFullTranscript(storedTranscript);
@@ -92,14 +119,19 @@ export function MeetingProvider({ children }: { children: React.ReactNode }) {
 
   const setAnalysisData = (newResearch: ResearchSummary, newStrategy: StrategyBrief) => {
     setResearch(newResearch);
-    setStrategy(newStrategy);
-    
-    // Do not cache fallback error strategies so the user isn't permanently locked out
-    const hasError = newStrategy.situationAnalysis?.includes("[ERROR:");
-    if (!hasError) {
+
+    // A fallback error brief is never stored, in memory or on disk: other pages
+    // (rehearsal, live coach) would treat its "[ERROR: ...]" text as a real brief.
+    // The research is kept so a retry only has to rebuild the strategy.
+    if (isErrorBrief(newStrategy)) {
+      setStrategy(null);
       localStorage.setItem("meetingResearch", JSON.stringify(newResearch));
-      localStorage.setItem("meetingStrategy", JSON.stringify(newStrategy));
+      localStorage.removeItem("meetingStrategy");
+      return;
     }
+    setStrategy(newStrategy);
+    localStorage.setItem("meetingResearch", JSON.stringify(newResearch));
+    localStorage.setItem("meetingStrategy", JSON.stringify(newStrategy));
   };
 
   const setRecapData = (transcript: string, newCommitments: Commitment[], newDeal?: DealOutcome) => {
@@ -135,7 +167,7 @@ export function MeetingProvider({ children }: { children: React.ReactNode }) {
   }
 
   return (
-    <MeetingContext.Provider value={{ meetingId, setup, research, strategy, fullTranscript, commitments, dealOutcome, setMeetingData, setAnalysisData, setRecapData, clearMeetingData }}>
+    <MeetingContext.Provider value={{ meetingId, setup, research, strategy, fullTranscript, commitments, dealOutcome, setMeetingData, setAnalysisData, setRecapData, clearMeetingData, getBriefRun, setBriefRun }}>
       {children}
     </MeetingContext.Provider>
   );

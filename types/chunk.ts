@@ -34,7 +34,7 @@ export interface DocumentChunkMetadata {
 }
 
 export interface DocumentChunk {
-  /** Globally unique ID for this chunk — `${sourceId}-chunk-${index}` by convention */
+  /** Stable ID for this chunk: a hash of meetingId, sourceId and position, so re-ingesting overwrites it */
   id: string;
   /** The raw text content of this chunk */
   text: string;

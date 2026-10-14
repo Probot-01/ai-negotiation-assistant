@@ -45,6 +45,8 @@ data/outcomes/*.json
 data/consent/*.json
 data/activity/*.json
 data/followups/*.json
+data/feedback/*.json
+data/recaps/*.json
 
 # scratch and test files
 scratch/

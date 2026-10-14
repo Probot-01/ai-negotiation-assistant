@@ -4,6 +4,7 @@ import React, { useEffect, useRef, useState } from "react";
 import { useRouter } from "next/navigation";
 import { useMeeting } from "@/lib/context/MeetingContext";
 import type { MeetingSetup } from "@/types/meeting";
+import { MAX_NAME_CHARS, MAX_NOTES_CHARS, MAX_TEXT_CHARS } from "@/lib/validation/limits";
 
 type FieldName = keyof Omit<MeetingSetup, "priorities">;
 
@@ -61,7 +62,17 @@ export default function SetupPage() {
   const { setMeetingData } = useMeeting();
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [files, setFiles] = useState<File[]>([]);
-  const [uploadProgress, setUploadProgress] = useState<Record<string, string>>({});
+  /** Upload status per file, keyed by its index in `files` (two files can share a name). */
+  const [uploadProgress, setUploadProgress] = useState<Record<number, string>>({});
+  /** The server's reason for each failed upload, keyed like uploadProgress. */
+  const [uploadErrors, setUploadErrors] = useState<Record<number, string>>({});
+  /** Files whose text was cut at the extraction limit. */
+  const [truncatedFiles, setTruncatedFiles] = useState<string[]>([]);
+  /**
+   * One meeting id for every submit attempt on this page, so retrying after a failed
+   * upload adds to the same meeting instead of orphaning the documents already stored.
+   */
+  const meetingIdRef = useRef<string | null>(null);
   const [errors, setErrors] = useState<Partial<Record<FieldName, string>>>({});
   const [notice, setNotice] = useState<string | null>(null);
   const [isDragging, setIsDragging] = useState(false);
@@ -121,10 +132,33 @@ export default function SetupPage() {
 
   const removeFile = (index: number) => {
     setFiles((prev) => prev.filter((_, i) => i !== index));
+    // Statuses are keyed by index, so shift the ones after the removed file down.
+    const shift = <T,>(prev: Record<number, T>) => {
+      const next: Record<number, T> = {};
+      for (const [key, value] of Object.entries(prev)) {
+        const i = Number(key);
+        if (i < index) next[i] = value;
+        else if (i > index) next[i - 1] = value;
+      }
+      return next;
+    };
+    setUploadProgress(shift);
+    setUploadErrors(shift);
   };
 
-  const processFile = async (file: File, meetingId: string): Promise<boolean> => {
-    setUploadProgress((prev) => ({ ...prev, [file.name]: "Extracting text..." }));
+  /** The server's error message from a failed response, or a generic one. */
+  const serverError = async (res: Response, fallback: string): Promise<string> => {
+    const body = await res.json().catch(() => null) as { error?: unknown } | null;
+    return typeof body?.error === "string" && body.error ? body.error : `${fallback} (${res.status})`;
+  };
+
+  const processFile = async (file: File, index: number, meetingId: string): Promise<boolean> => {
+    setUploadProgress((prev) => ({ ...prev, [index]: "Extracting text..." }));
+    setUploadErrors((prev) => {
+      const next = { ...prev };
+      delete next[index];
+      return next;
+    });
     
     try {
       const form = new FormData();
@@ -135,11 +169,14 @@ export default function SetupPage() {
         body: form
       });
       
-      if (!extractRes.ok) throw new Error("Extraction failed");
+      if (!extractRes.ok) throw new Error(await serverError(extractRes, "Text extraction failed"));
       
-      const { text } = await extractRes.json();
+      const { text, truncated } = await extractRes.json() as { text: string; truncated?: boolean };
+      if (truncated) {
+        setTruncatedFiles((prev) => (prev.includes(file.name) ? prev : [...prev, file.name]));
+      }
       
-      setUploadProgress((prev) => ({ ...prev, [file.name]: "Ingesting into knowledge base..." }));
+      setUploadProgress((prev) => ({ ...prev, [index]: "Ingesting into knowledge base..." }));
       
       const ingestRes = await fetch("/api/ingest", {
         method: "POST",
@@ -152,12 +189,14 @@ export default function SetupPage() {
         })
       });
       
-      if (!ingestRes.ok) throw new Error("Ingestion failed");
+      if (!ingestRes.ok) throw new Error(await serverError(ingestRes, "Adding the document failed"));
       
-      setUploadProgress((prev) => ({ ...prev, [file.name]: "Complete" }));
+      setUploadProgress((prev) => ({ ...prev, [index]: "Complete" }));
       return true;
     } catch (err) {
-      setUploadProgress((prev) => ({ ...prev, [file.name]: "Failed" }));
+      const message = err instanceof TypeError ? "Couldn't reach the server." : err instanceof Error ? err.message : String(err);
+      setUploadProgress((prev) => ({ ...prev, [index]: "Failed" }));
+      setUploadErrors((prev) => ({ ...prev, [index]: message }));
       console.error(err);
       return false;
     }
@@ -189,10 +228,13 @@ export default function SetupPage() {
     setIsSubmitting(true);
     setPendingMeetingId(null);
     
-    const meetingId = crypto.randomUUID();
+    meetingIdRef.current ??= crypto.randomUUID();
+    const meetingId = meetingIdRef.current;
     
-    // Process all files in parallel
-    const results = files.length > 0 ? await Promise.all(files.map(file => processFile(file, meetingId))) : [];
+    // Process files in parallel, skipping ones already stored on an earlier attempt.
+    const results = await Promise.all(
+      files.map((file, i) => (uploadProgress[i] === "Complete" ? Promise.resolve(true) : processFile(file, i, meetingId)))
+    );
     
     if (results.some((ok) => !ok)) {
       // Don't silently drop documents the user expects the brief to use.
@@ -205,7 +247,7 @@ export default function SetupPage() {
     goToMeeting(meetingId);
   };
 
-  const failedCount = files.filter((f) => uploadProgress[f.name] === "Failed").length;
+  const failedCount = files.filter((_, i) => uploadProgress[i] === "Failed").length;
 
   return (
     <main className="min-h-screen bg-neutral-950 text-neutral-100 px-4 py-8 sm:p-8 flex justify-center selection:bg-indigo-500/30">
@@ -235,13 +277,13 @@ export default function SetupPage() {
 
               <Field label="Main goal" name="userGoal" required error={errors.userGoal}>
                 {(a) => (
-                  <textarea {...a} name="userGoal" value={formData.userGoal} onChange={handleChange} rows={2} placeholder="e.g. Close a 12-month SaaS contract at $4,000/month" className={`${inputClass} resize-none`} />
+                  <textarea {...a} name="userGoal" maxLength={MAX_TEXT_CHARS} value={formData.userGoal} onChange={handleChange} rows={2} placeholder="e.g. Close a 12-month SaaS contract at $4,000/month" className={`${inputClass} resize-none`} />
                 )}
               </Field>
 
               <Field label="Walk-away point" name="walkAwayCondition" hint="Recommended: the live coach warns you if the deal approaches this.">
                 {(a) => (
-                  <textarea {...a} name="walkAwayCondition" value={formData.walkAwayCondition} onChange={handleChange} rows={2} placeholder="e.g. Won't go below $2,500/month" className={`${inputClass} resize-none`} />
+                  <textarea {...a} name="walkAwayCondition" maxLength={MAX_TEXT_CHARS} value={formData.walkAwayCondition} onChange={handleChange} rows={2} placeholder="e.g. Won't go below $2,500/month" className={`${inputClass} resize-none`} />
                 )}
               </Field>
 
@@ -253,21 +295,21 @@ export default function SetupPage() {
                 {[0, 1, 2].map(i => (
                   <div key={i} className="flex items-center gap-3">
                     <span className="text-neutral-500 font-mono text-sm" aria-hidden="true">{i + 1}.</span>
-                    <input aria-label={`Priority ${i + 1}`} value={formData.priorities[i]} onChange={(e) => handlePriorityChange(i, e.target.value)} placeholder={`Priority ${i + 1}`} className={inputClass} />
+                    <input aria-label={`Priority ${i + 1}`} maxLength={MAX_TEXT_CHARS} value={formData.priorities[i]} onChange={(e) => handlePriorityChange(i, e.target.value)} placeholder={`Priority ${i + 1}`} className={inputClass} />
                   </div>
                 ))}
               </fieldset>
 
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
                 <Field label="Your name" name="userName">
-                  {(a) => <input {...a} name="userName" autoComplete="name" value={formData.userName} onChange={handleChange} className={inputClass} />}
+                  {(a) => <input {...a} name="userName" maxLength={MAX_NAME_CHARS} autoComplete="name" value={formData.userName} onChange={handleChange} className={inputClass} />}
                 </Field>
                 <Field label="Your role" name="userRole">
-                  {(a) => <input {...a} name="userRole" autoComplete="organization-title" value={formData.userRole} onChange={handleChange} className={inputClass} />}
+                  {(a) => <input {...a} name="userRole" maxLength={MAX_NAME_CHARS} autoComplete="organization-title" value={formData.userRole} onChange={handleChange} className={inputClass} />}
                 </Field>
               </div>
               <Field label="Your company" name="userCompany">
-                {(a) => <input {...a} name="userCompany" autoComplete="organization" value={formData.userCompany} onChange={handleChange} className={inputClass} />}
+                {(a) => <input {...a} name="userCompany" maxLength={MAX_NAME_CHARS} autoComplete="organization" value={formData.userCompany} onChange={handleChange} className={inputClass} />}
               </Field>
             </fieldset>
 
@@ -280,24 +322,24 @@ export default function SetupPage() {
               </h2>
 
               <Field label="Counterparty company" name="counterpartyCompany" required error={errors.counterpartyCompany}>
-                {(a) => <input {...a} name="counterpartyCompany" value={formData.counterpartyCompany} onChange={handleChange} placeholder="e.g. Acme Corp" className={inputClass} />}
+                {(a) => <input {...a} name="counterpartyCompany" maxLength={MAX_NAME_CHARS} value={formData.counterpartyCompany} onChange={handleChange} placeholder="e.g. Acme Corp" className={inputClass} />}
               </Field>
 
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
                 <Field label="Contact name" name="counterpartyContact">
-                  {(a) => <input {...a} name="counterpartyContact" value={formData.counterpartyContact} onChange={handleChange} className={inputClass} />}
+                  {(a) => <input {...a} name="counterpartyContact" maxLength={MAX_NAME_CHARS} value={formData.counterpartyContact} onChange={handleChange} className={inputClass} />}
                 </Field>
                 <Field label="Contact role" name="counterpartyRole">
-                  {(a) => <input {...a} name="counterpartyRole" value={formData.counterpartyRole} onChange={handleChange} className={inputClass} />}
+                  {(a) => <input {...a} name="counterpartyRole" maxLength={MAX_NAME_CHARS} value={formData.counterpartyRole} onChange={handleChange} className={inputClass} />}
                 </Field>
               </div>
 
               <Field label="Meeting topic or agenda" name="meetingTopic">
-                {(a) => <textarea {...a} name="meetingTopic" value={formData.meetingTopic} onChange={handleChange} rows={2} className={`${inputClass} resize-none`} />}
+                {(a) => <textarea {...a} name="meetingTopic" maxLength={MAX_TEXT_CHARS} value={formData.meetingTopic} onChange={handleChange} rows={2} className={`${inputClass} resize-none`} />}
               </Field>
 
               <Field label="Existing notes" name="existingNotes">
-                {(a) => <textarea {...a} name="existingNotes" value={formData.existingNotes} onChange={handleChange} rows={2} placeholder="Previous history, context..." className={`${inputClass} resize-none`} />}
+                {(a) => <textarea {...a} name="existingNotes" maxLength={MAX_NOTES_CHARS} value={formData.existingNotes} onChange={handleChange} rows={2} placeholder="Previous history, context..." className={`${inputClass} resize-none`} />}
               </Field>
 
               <div className="space-y-2">
@@ -326,11 +368,15 @@ export default function SetupPage() {
                 {files.length > 0 && (
                   <ul className="mt-3 space-y-2 text-sm text-neutral-300 bg-neutral-950 p-4 rounded-lg border border-neutral-800" aria-live="polite">
                     {files.map((f, i) => {
-                      const status = uploadProgress[f.name] || "Ready to upload";
+                      const status = uploadProgress[i] || "Ready to upload";
+                      const failure = uploadErrors[i];
                       const tone = status === "Failed" ? "text-red-300 bg-red-400/10" : status === "Complete" ? "text-green-300 bg-green-400/10" : "text-neutral-400 bg-neutral-800";
                       return (
                         <li key={`${f.name}-${f.size}`} className="flex justify-between items-center gap-3">
-                          <span className="truncate min-w-0 font-mono text-xs">{f.name}</span>
+                          <span className="min-w-0">
+                            <span className="block truncate font-mono text-xs">{f.name}</span>
+                            {status === "Failed" && failure && <span className="block text-xs text-red-300">{failure}</span>}
+                          </span>
                           <span className="flex shrink-0 items-center gap-2">
                             <span className={`text-xs px-2 py-1 rounded-md ${tone}`}>
                               {status === "Complete" ? "✓ Uploaded" : status === "Failed" ? "✕ Failed" : status}
@@ -350,10 +396,16 @@ export default function SetupPage() {
             </fieldset>
           </div>
 
+          {truncatedFiles.length > 0 && (
+            <div role="status" className="rounded-lg border border-amber-700/60 bg-amber-950/30 px-4 py-3 text-sm text-amber-200">
+              {truncatedFiles.length === 1 ? `"${truncatedFiles[0]}" is` : `${truncatedFiles.length} documents are`} very long, so only the first part of the text was used for the brief.
+            </div>
+          )}
+
           {pendingMeetingId && failedCount > 0 && (
             <div ref={errorSummaryRef} tabIndex={-1} role="alert" className="rounded-lg border border-red-800 bg-red-950/30 px-4 py-3 text-sm text-red-200 flex flex-wrap items-center justify-between gap-3">
               <span>
-                {failedCount} document{failedCount > 1 ? "s" : ""} couldn&apos;t be uploaded. Remove {failedCount > 1 ? "them" : "it"} and try again, or continue without {failedCount > 1 ? "them" : "it"}.
+                {failedCount} document{failedCount > 1 ? "s" : ""} couldn&apos;t be uploaded. Submit again to retry {failedCount > 1 ? "them" : "it"}, remove {failedCount > 1 ? "them" : "it"}, or continue without {failedCount > 1 ? "them" : "it"}.
               </span>
               <button type="button" onClick={() => goToMeeting(pendingMeetingId)} className="rounded-lg border border-red-700 px-3 py-1.5 text-red-100 hover:bg-red-900/40">
                 Continue without {failedCount > 1 ? "them" : "it"}

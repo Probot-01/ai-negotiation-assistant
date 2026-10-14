@@ -1,7 +1,8 @@
 "use client";
 
-import React, { useCallback, useRef, useState } from "react";
+import React, { useCallback, useEffect, useRef, useState } from "react";
 import { RecordingConsentDialog } from "./RecordingConsentDialog";
+import { fetchConsentOnRecord } from "./consentStatus";
 
 interface UseRecordingConsentOptions {
   meetingId: string | null;
@@ -12,7 +13,8 @@ interface UseRecordingConsentOptions {
 /**
  * Gate for live capture. `ensureConsent()` resolves true right away once consent was confirmed
  * for this meeting; otherwise it opens the consent dialog and resolves when the user confirms
- * (true) or cancels (false). Render `consentDialog` anywhere in the page.
+ * (true) or cancels (false). Render `consentDialog` anywhere in the page. Consent already on
+ * record for the meeting (an earlier visit, before a refresh) counts as confirmed.
  */
 export function useRecordingConsent({ meetingId, userName, userCompany }: UseRecordingConsentOptions) {
   const [confirmedFor, setConfirmedFor] = useState<string | null>(null);
@@ -20,6 +22,17 @@ export function useRecordingConsent({ meetingId, userName, userCompany }: UseRec
   const resolverRef = useRef<((ok: boolean) => void) | null>(null);
 
   const consentGranted = meetingId !== null && confirmedFor === meetingId;
+
+  useEffect(() => {
+    if (!meetingId) return;
+    let cancelled = false;
+    void fetchConsentOnRecord(meetingId).then(onRecord => {
+      if (onRecord && !cancelled) setConfirmedFor(meetingId);
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [meetingId]);
 
   const settle = useCallback((ok: boolean) => {
     setOpen(false);

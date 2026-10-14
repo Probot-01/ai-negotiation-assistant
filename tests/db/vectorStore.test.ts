@@ -98,3 +98,69 @@ describe("upsertChunks", () => {
     expect(activity.meetingId).toBe("m1");
   });
 });
+
+describe("embedding function", () => {
+  it("creates collections with embeddingFunction null so chromadb never loads its default embedder", async () => {
+    client.getOrCreateCollection.mockResolvedValue({ upsert: vi.fn() });
+    await store.getOrCreateCollection("m1");
+    expect(client.getOrCreateCollection).toHaveBeenCalledWith(
+      expect.objectContaining({ name: "meeting_m1", embeddingFunction: null, configuration: { hnsw: { space: "cosine" } } })
+    );
+  });
+
+  it("opens existing collections with an explicit (non-embedding) function for queries", async () => {
+    const query = vi.fn().mockResolvedValue({ ids: [[]], documents: [[]], metadatas: [[]], distances: [[]] });
+    client.getCollection.mockResolvedValue({ query, configuration: { hnsw: { space: "cosine" } } });
+    await store.queryChunks("m1", [0.1], 5);
+    const args = client.getCollection.mock.calls[0][0];
+    expect(args.name).toBe("meeting_m1");
+    expect(args.embeddingFunction).toBeDefined();
+    await expect(args.embeddingFunction.generate(["x"])).rejects.toThrow(/embedder/);
+  });
+});
+
+describe("queryChunks", () => {
+  it("returns [] for a meeting with no collection, without creating one", async () => {
+    client.getCollection.mockRejectedValue(notFound());
+    expect(await store.queryChunks("nothing-yet", [0.1], 5)).toEqual([]);
+    expect(client.getOrCreateCollection).not.toHaveBeenCalled();
+  });
+
+  it("passes a metadata filter and returns the stored file name", async () => {
+    const query = vi.fn().mockResolvedValue({
+      ids: [["c1"]],
+      documents: [["Contract text"]],
+      metadatas: [[{ sourceId: "u1", sourceType: "upload", filename: "contract.pdf" }]],
+      distances: [[0.2]],
+    });
+    client.getCollection.mockResolvedValue({ query, configuration: { hnsw: { space: "cosine" } } });
+    const [hit] = await store.queryChunks("m1", [0.1], 8, { sourceType: "upload" });
+    expect(query).toHaveBeenCalledWith(expect.objectContaining({ nResults: 8, where: { sourceType: "upload" } }));
+    expect(hit.metadata.filename).toBe("contract.pdf");
+    expect(hit.score).toBeCloseTo(0.8);
+  });
+
+  it("still throws when Chroma is unreachable", async () => {
+    client.getCollection.mockRejectedValue(new TypeError("fetch failed"));
+    await expect(store.queryChunks("m1", [0.1])).rejects.toThrow("fetch failed");
+  });
+});
+
+describe("upsertChunks metadata", () => {
+  it("stores the uploaded file name", async () => {
+    const upsert = vi.fn().mockResolvedValue(undefined);
+    client.getOrCreateCollection.mockResolvedValue({ upsert });
+    await store.upsertChunks("m1", [
+      { id: "c1", text: "hi", embedding: [0.1], metadata: { sourceId: "s", sourceType: "upload", entityIds: [], filename: "a.pdf" } as never },
+    ]);
+    expect(upsert.mock.calls[0][0].metadatas[0]).toEqual({ sourceId: "s", sourceType: "upload", filename: "a.pdf" });
+  });
+});
+
+describe("chromaConnection", () => {
+  it("uses host, port and ssl instead of the deprecated path", () => {
+    expect(store.chromaConnection({})).toEqual({ host: "localhost", port: 8000, ssl: false });
+    expect(store.chromaConnection({ CHROMA_HOST: "chroma", CHROMA_PORT: "9000" })).toEqual({ host: "chroma", port: 9000, ssl: false });
+    expect(store.chromaConnection({ CHROMA_HOST: "https://db.example.com" })).toEqual({ host: "db.example.com", port: 443, ssl: true });
+  });
+});

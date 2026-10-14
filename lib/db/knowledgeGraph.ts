@@ -151,6 +151,17 @@ export function inferRelations(entities: ExtractedEntity[]): Edge[] {
 }
 
 /**
+ * Every entity stored for the meeting, best-documented first (most related claims),
+ * capped at `limit`. Returns [] when the meeting has no graph yet.
+ */
+export function listEntities(meetingId: string, limit = 50): ExtractedEntity[] {
+  const graph = loadGraph(meetingId);
+  return Object.values(graph.nodes)
+    .sort((a, b) => (b.relatedClaims?.length ?? 0) - (a.relatedClaims?.length ?? 0))
+    .slice(0, limit);
+}
+
+/**
  * Case-insensitive fuzzy match lookup for a single entity by name.
  */
 export function getEntityByName(meetingId: string, name: string): ExtractedEntity | null {

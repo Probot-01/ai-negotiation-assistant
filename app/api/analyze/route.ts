@@ -23,6 +23,9 @@ const MIN_ANALYSIS_INTERVAL_MS = 8000;
 /** Sessions idle for longer than this are evicted from memory. */
 const SESSION_TTL_MS = 3 * 60 * 60 * 1000;
 
+/** Server-side retries of a failed streamed analysis before it waits for the browser's next request. */
+const STREAM_RETRY_LIMIT = 3;
+
 /** How many past insight texts are kept to de-duplicate against. */
 const RECENT_INSIGHTS_KEPT = 30;
 const sessionStore = liveSessions;
@@ -32,6 +35,13 @@ function json(body: unknown, status = 200) {
 }
 
 const termKey = (term: string) => term.trim().toLowerCase();
+
+/** True for a research or strategy object with something in it (the brief may still be streaming). */
+const hasContent = (value: unknown): boolean =>
+  typeof value === "object" && value !== null && Object.keys(value).length > 0;
+
+/** The diarized voice that mic-only capture labels as us. */
+const usVoice = (speaker0Is: "me" | "them") => (speaker0Is === "me" ? "0" : "1");
 
 /**
  * Applies the model's sheet on top of the previous one. Terms the model left out are kept
@@ -134,6 +144,7 @@ function snapshot(state: LiveSession) {
     concessions: state.concessions,
     people: currentPeople(state),
     version: state.version,
+    hasStrategy: state.hasStrategy,
   };
 }
 
@@ -197,15 +208,20 @@ function scheduleAnalysis(meetingId: string, state: LiveSession) {
     if (state.analysisInFlight) return scheduleAnalysis(meetingId, state);
     try {
       const insights = await runAnalysis(meetingId, state);
+      state.failedAnalyses = 0;
       const payload = { analyzed: true, insights, ...snapshot(state) };
       if (publish(meetingId, { type: "analysis", payload }) === 0) state.undeliveredInsights.push(...insights);
       // Speech that arrived while Claude was working gets its own analysis.
       scheduleAnalysis(meetingId, state);
     } catch (error) {
-      // No automatic retry loop: the next request from the browser schedules it again.
       console.error("[/api/analyze] Streamed analysis failed:", error);
-      const message = error instanceof UsageCapError ? error.message : "Live analysis failed; retrying with the next speech.";
-      publish(meetingId, { type: "analysis-error", payload: { message, capReached: error instanceof UsageCapError } });
+      const capReached = error instanceof UsageCapError;
+      // The batch is pending again. Retry it a few times without waiting for more speech; past
+      // that (or at the spending cap) the browser's next request schedules it again.
+      state.failedAnalyses = capReached ? 0 : state.failedAnalyses + 1;
+      if (!capReached && state.failedAnalyses <= STREAM_RETRY_LIMIT) scheduleAnalysis(meetingId, state);
+      const message = capReached ? error.message : "Live analysis failed; retrying shortly.";
+      publish(meetingId, { type: "analysis-error", payload: { message, capReached } });
     }
   }, wait);
 }
@@ -219,12 +235,14 @@ export async function POST(req: NextRequest) {
       return json({ error: "Invalid request", details: parsed.error.flatten() }, 400);
     }
 
-    const { meetingId, segments, isFirstCall, context, speakerNames, speakerRoles } = parsed.data;
+    const { meetingId, segments, isFirstCall, context, speakerNames, speakerRoles, speaker0Is } = parsed.data;
     const now = Date.now();
     evictIdleSessions(now);
 
     if (isFirstCall || !sessionStore.has(meetingId)) {
-      if (!context) {
+      // Mid-meeting the plan alone isn't enough: without the browser's live state (resume) the
+      // new session would start with an empty conversation.
+      if (!context || (!isFirstCall && !context.resume)) {
         return json({ error: "No live session for this meeting. Resend with the meeting plan.", needsContext: true }, 409);
       }
       // Built once per session so the system prompt stays byte-identical across calls (prompt caching).
@@ -243,6 +261,7 @@ export async function POST(req: NextRequest) {
       sessionStore.set(meetingId, {
         conversationState,
         cachedSystemPrompt,
+        hasStrategy: hasContent(context.strategy),
         lastAnalysisAt: 0,
         lastSeenAt: now,
         analysisInFlight: false,
@@ -256,17 +275,36 @@ export async function POST(req: NextRequest) {
         recentInsights: resume?.insightTexts ?? [],
         // Survives a server restart: votes are on disk.
         feedback: readInsightFeedback(meetingId).map(f => ({ text: f.text, vote: f.vote })),
+        failedAnalyses: 0,
         analysisTimer: null,
         undeliveredInsights: [],
         // Continues from previous so a restarted session never looks older to the browser.
         version: (previous?.version ?? 0) + 1,
       });
+    } else if (context && hasContent(context.strategy) && !sessionStore.get(meetingId)!.hasStrategy) {
+      // Listening started before the brief was ready. Rebuild the prompt once now that it is
+      // (one prompt-cache miss); the conversation and live state stay as they are.
+      const session = sessionStore.get(meetingId)!;
+      session.cachedSystemPrompt = buildCachedSystemPrompt(
+        context.strategy as StrategyBrief,
+        (context.research ?? {}) as ResearchSummary,
+        context.setup as unknown as MeetingSetup
+      );
+      session.hasStrategy = true;
     }
 
     const state = sessionStore.get(meetingId)!;
     state.lastSeenAt = now;
     if (speakerNames) state.conversationState.speakerNames = speakerNames;
     if (speakerRoles) state.conversationState.speakerRoles = speakerRoles;
+    if (speaker0Is) {
+      // The user changed which voice is them: move the lines already stored to the right side.
+      // New segments arrive labeled with the new mapping, so this runs before they're added.
+      if (state.speaker0Is && state.speaker0Is !== speaker0Is) {
+        state.conversationState.relabelUs(usVoice(state.speaker0Is), usVoice(speaker0Is));
+      }
+      state.speaker0Is = speaker0Is;
+    }
 
     // Every segment is stored, whether or not an analysis runs on this call.
     for (const seg of segments) {
@@ -292,7 +330,8 @@ export async function POST(req: NextRequest) {
         streaming: true,
         insights: takeUndelivered(state),
         ...snapshot(state),
-        pending: false,
+        // A failed analysis put its batch back; the browser keeps checking in until it's covered.
+        pending: state.failedAnalyses > 0 && state.pendingSegments > 0,
       });
     }
 

@@ -114,6 +114,9 @@ export interface MeetingRecap {
 
   /** The action items as saved for tracking, with ids for ticking them off. Added by /api/recap. */
   followUps?: FollowUp[];
+
+  /** When this recap was generated and saved (ISO). Added by /api/recap. */
+  generatedAt?: string;
 }
 
 // ─── Zod Schema (LLM output enforcement) ─────────────────────────────────────

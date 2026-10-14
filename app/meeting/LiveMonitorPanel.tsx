@@ -27,16 +27,10 @@ import {
   type SpeakerNames as SpeakerNameMap,
   type SpeakerProfile,
 } from "@/lib/context/speakers";
+import { segmentsNotInResume, tipsByTier, toOutgoing, type QueuedSegment } from "./liveMonitorHelpers";
 
 type SpeakerMapping = "me" | "them"; // 'me' == 'us' in API
 type InsightWithFade = LiveInsight & { faded?: boolean };
-
-interface OutgoingSegment {
-  speaker: "us" | "them";
-  text: string;
-  /** Which voice on their side, so a name given later applies to it. */
-  voice?: string;
-}
 
 /** Longest a non-urgent tip waits for a natural pause before it is shown anyway. */
 const MAX_HOLD_FOR_PAUSE_MS = 15000;
@@ -76,28 +70,49 @@ export function LiveMonitorPanel() {
   
   const [query, setQuery] = useState("");
   const [queryResponse, setQueryResponse] = useState<string | null>(null);
+  const [queryError, setQueryError] = useState<string | null>(null);
   const [isQuerying, setIsQuerying] = useState(false);
 
   const captureRef = useRef<AudioCapture | null>(null);
+  // Guards Start against a second click while the first is still asking for permissions.
+  const startingRef = useRef(false);
+  const [starting, setStarting] = useState(false);
+  // A stopped capture still waiting for Deepgram's last words; a new Start waits for it.
+  const stoppingRef = useRef<Promise<void> | null>(null);
   const isFirstCallRef = useRef(true);
   const [audioStatus, setAudioStatus] = useState<string>('idle');
   const [captureMode, setCaptureMode] = useState<CaptureMode | null>(null);
   const [captureNotice, setCaptureNotice] = useState<string | null>(null);
   /** Words being spoken right now (not final yet), per speaker number. */
   const [interim, setInterim] = useState<Record<number, string>>({});
+  // The same, with each voice, so Stop can keep words Deepgram never finalized.
+  const interimRef = useRef<Record<number, { text: string; voice: number }>>({});
+  const captureModeRef = useRef<CaptureMode | null>(null);
+  captureModeRef.current = captureMode;
 
   // Live analysis queue. Every final segment is queued and sent in batches; nothing is dropped.
   const speaker0IsRef = useRef<SpeakerMapping>(speaker0Is);
   const speakerNamesRef = useRef<SpeakerNameMap>(speakerNames);
   speakerNamesRef.current = speakerNames;
-  const outgoingRef = useRef<OutgoingSegment[]>([]);
+  const outgoingRef = useRef<QueuedSegment[]>([]);
   const analyzeInFlightRef = useRef(false);
+  // Settles when the request in flight finishes, so Stop's last flush can wait for it.
+  const inFlightRef = useRef<Promise<void> | null>(null);
   const serverHasPendingRef = useRef(false);
   const needsContextRef = useRef(true);
+  // The server's prompt has no strategy yet (listening started before the brief finished).
+  const serverHasStrategyRef = useRef(false);
   const flushTimerRef = useRef<ReturnType<typeof setInterval> | null>(null);
 
+  // Set when "Speaker 0 is" changes mid-meeting, so the server relabels the lines it already has.
+  const mappingDirtyRef = useRef(false);
   useEffect(() => {
+    if (speaker0IsRef.current === speaker0Is) return;
     speaker0IsRef.current = speaker0Is;
+    if (captureModeRef.current === 'mic-only' && !isFirstCallRef.current) {
+      mappingDirtyRef.current = true;
+      void flushRef.current();
+    }
   }, [speaker0Is]);
 
   useEffect(() => {
@@ -300,11 +315,23 @@ export function LiveMonitorPanel() {
 
   const flushToAnalyze = async () => {
     if (!meetingId || analyzeInFlightRef.current) return;
-    if (outgoingRef.current.length === 0 && !serverHasPendingRef.current) return;
+    const mappingChanged = mappingDirtyRef.current;
+    if (outgoingRef.current.length === 0 && !serverHasPendingRef.current && !mappingChanged) return;
 
-    const segments = outgoingRef.current.splice(0);
+    const queued = outgoingRef.current.splice(0);
     const sendContext = isFirstCallRef.current || needsContextRef.current;
+    const resume = sendContext ? buildResume() : undefined;
+    const outgoing = queued.map(q => toOutgoing(q, speaker0IsRef.current));
+    // After a 409 the resumed transcript already has the queued lines; don't send them twice.
+    const segments = resume ? segmentsNotInResume(outgoing, resume.turns) : outgoing;
+    // Until the server's prompt has the strategy, keep sending the plan (without the live state):
+    // the brief may still have been streaming when listening started.
+    const sendPlan = sendContext || (!serverHasStrategyRef.current && Boolean(strategy));
+    const micOnly = captureModeRef.current === 'mic-only';
+    mappingDirtyRef.current = false;
     analyzeInFlightRef.current = true;
+    let settle!: () => void;
+    inFlightRef.current = new Promise<void>(resolve => { settle = resolve; });
     try {
       const r = await fetch('/api/analyze', {
         method: 'POST',
@@ -315,14 +342,16 @@ export function LiveMonitorPanel() {
           isFirstCall: isFirstCallRef.current,
           speakerNames: namesForCoach(speakerNamesRef.current),
           speakerRoles: rolesForCoach(speakerNamesRef.current),
-          context: sendContext && setup ? { setup, research, strategy, resume: buildResume() } : undefined,
+          ...(micOnly ? { speaker0Is: speaker0IsRef.current } : {}),
+          context: sendPlan && setup ? { setup, research, strategy, ...(sendContext ? { resume } : {}) } : undefined,
         })
       });
 
       if (r.status === 409) {
         // Server lost the session (restart). Segments were not stored: requeue and resend with the plan.
-        outgoingRef.current.unshift(...segments);
+        outgoingRef.current.unshift(...queued);
         needsContextRef.current = true;
+        mappingDirtyRef.current = mappingDirtyRef.current || mappingChanged;
         // The new server session counts its state versions from scratch.
         stateVersionRef.current = -1;
         return;
@@ -343,13 +372,17 @@ export function LiveMonitorPanel() {
       }
       const data = await r.json();
       serverHasPendingRef.current = Boolean(data.pending);
+      serverHasStrategyRef.current = Boolean(data.hasStrategy);
       applyAnalysis(data);
     } catch (err) {
       // Network failure: we don't know if the server got them, so requeue rather than lose them.
-      outgoingRef.current.unshift(...segments);
+      outgoingRef.current.unshift(...queued);
+      mappingDirtyRef.current = mappingDirtyRef.current || mappingChanged;
       console.error('[Analyze] Error:', err);
     } finally {
       analyzeInFlightRef.current = false;
+      inFlightRef.current = null;
+      settle();
     }
   };
 
@@ -366,103 +399,174 @@ export function LiveMonitorPanel() {
     };
   }, [isListening]);
 
-  const startListening = async () => {
-    // Ask everyone for consent (once per meeting) before any audio leaves the browser.
-    if (!(await ensureConsent())) return
-    
-    // Short-lived Deepgram keys from the server; the main key never reaches the browser.
-    // Fetched again on every reconnect, since each key only lives a few minutes.
-    const getDeepgramKey = async () => {
-      const tokenRes = await fetch('/api/deepgram/token', { cache: 'no-store' })
-      const tokenData = await tokenRes.json()
-      if (!tokenRes.ok || !tokenData.key) throw new Error(tokenData.error || 'No key returned')
-      return tokenData.key as string
-    }
+  // Stop capture when the panel goes away (navigation) or the page is closed, so the mic and the
+  // Deepgram socket don't stay open in the background.
+  useEffect(() => {
+    const stopCapture = () => {
+      const capture = captureRef.current;
+      captureRef.current = null;
+      if (capture) stoppingRef.current = capture.stop();
+    };
+    const onPageHide = () => {
+      stopCapture();
+      // The page may come back from the back/forward cache: show capture as stopped.
+      setIsListening(false);
+      setAudioStatus('stopped');
+    };
+    window.addEventListener('pagehide', onPageHide);
+    return () => {
+      window.removeEventListener('pagehide', onPageHide);
+      stopCapture();
+      if (flushTimerRef.current) clearInterval(flushTimerRef.current);
+      flushTimerRef.current = null;
+      if (holdTimerRef.current) clearTimeout(holdTimerRef.current);
+      holdTimerRef.current = null;
+    };
+  }, []);
 
-    setCaptureNotice(null)
-    setInterim({})
-    captureRef.current = new AudioCapture()
-    
-    await captureRef.current.start({
-      getDeepgramKey,
-
-      onModeChange: (mode) => {
-        setCaptureMode(mode)
-        // With two channels the mic is always you; the manual mapping only applies to mic-only.
-        if (mode === 'two-channel') setSpeaker0Is('me')
-      },
-
-      onNotice: (message) => setCaptureNotice(message),
-
-      onPause: () => {
-        if (heldInsightsRef.current.length) releaseHeldInsights()
-      },
-      
-      onTranscript: (text, speakerNum, isFinal, voice) => {
-        if (!isFinal) {
-          setInterim(prev => ({ ...prev, [speakerNum]: text }))
-          return
-        }
-        setInterim(prev => {
-          if (!(speakerNum in prev)) return prev
-          const next = { ...prev }
-          delete next[speakerNum]
-          return next
-        })
-        if (text.trim()) {
-          // Add to transcript display
-          setTranscript(prev => {
-            const last = prev[prev.length - 1];
-            if (last && last.speakerId === speakerNum && (last.voice ?? last.speakerId) === voice) {
-              return [
-                ...prev.slice(0, -1),
-                { ...last, text: last.text + ' ' + text.trim() }
-              ];
-            }
-            return [...prev, {
-              id: Math.random().toString(36).substring(7),
-              speakerId: speakerNum,
-              voice,
-              text: text.trim(),
-              isFinal: true
-            }];
-          });
-          
-          // Queue for the live coach; the flush timer sends everything queued in one batch.
-          const trimmed = text.trim();
-          if (trimmed) {
-            const resolvedSpeaker = sideOf(speakerNum, speaker0IsRef.current);
-            outgoingRef.current.push(
-              resolvedSpeaker === 'them'
-                ? { speaker: resolvedSpeaker, text: trimmed, voice: voiceKeyOf({ speakerId: speakerNum, voice }) }
-                : { speaker: resolvedSpeaker, text: trimmed }
-            );
-            // A number from their side may cross the walk-away point: send it now for the instant check.
-            if (resolvedSpeaker === 'them' && /\d/.test(trimmed)) void flushRef.current();
-          }
-        }
-      },
-      
-      onError: (error) => {
-        setCaptureNotice(error)
-        setIsListening(false)
-      },
-      
-      onStatusChange: (status) => {
-        setAudioStatus(status)
-        // Stay "listening" through a reconnect: audio is buffered and sent once it's back.
-        setIsListening(status === 'active' || status === 'reconnecting')
+  /** Shows a final line and queues it for the live coach. */
+  const addFinalText = (text: string, speakerNum: number, voice: number) => {
+    const trimmed = text.trim();
+    if (!trimmed) return;
+    setTranscript(prev => {
+      const last = prev[prev.length - 1];
+      if (last && last.speakerId === speakerNum && (last.voice ?? last.speakerId) === voice) {
+        return [
+          ...prev.slice(0, -1),
+          { ...last, text: last.text + ' ' + trimmed }
+        ];
       }
-    })
+      return [...prev, {
+        id: Math.random().toString(36).substring(7),
+        speakerId: speakerNum,
+        voice,
+        text: trimmed,
+        isFinal: true
+      }];
+    });
+
+    // Queue for the live coach; the flush timer sends everything queued in one batch.
+    outgoingRef.current.push({ speakerId: speakerNum, voice, text: trimmed });
+    // A number from their side may cross the walk-away point: send it now for the instant check.
+    if (sideOf(speakerNum, speaker0IsRef.current) === 'them' && /\d/.test(trimmed)) void flushRef.current();
+  };
+
+  const startListening = async () => {
+    if (startingRef.current) return
+    startingRef.current = true
+    try {
+      // Ask everyone for consent (once per meeting) before any audio leaves the browser.
+      if (!(await ensureConsent())) return
+      setStarting(true)
+
+      // Short-lived Deepgram keys from the server; the main key never reaches the browser.
+      // Fetched again on every reconnect, since each key only lives a few minutes.
+      const getDeepgramKey = async () => {
+        const tokenRes = await fetch('/api/deepgram/token', { cache: 'no-store' })
+        const tokenData = await tokenRes.json()
+        if (!tokenRes.ok || !tokenData.key) throw new Error(tokenData.error || 'No key returned')
+        return tokenData.key as string
+      }
+
+      // Never two captures at once: finish the previous one (and its last words) first.
+      const previous = captureRef.current
+      captureRef.current = null
+      if (previous) stoppingRef.current = previous.stop()
+      if (stoppingRef.current) await stoppingRef.current
+      stoppingRef.current = null
+
+      setCaptureNotice(null)
+      setInterim({})
+      interimRef.current = {}
+      const capture = new AudioCapture()
+      captureRef.current = capture
+
+      const started = await capture.start({
+        getDeepgramKey,
+
+        onModeChange: (mode) => {
+          setCaptureMode(mode)
+          // With two channels the mic is always you; the manual mapping only applies to mic-only.
+          if (mode === 'two-channel') setSpeaker0Is('me')
+        },
+
+        onNotice: (message) => setCaptureNotice(message),
+
+        onPause: () => {
+          if (heldInsightsRef.current.length) releaseHeldInsights()
+        },
+
+        onTranscript: (text, speakerNum, isFinal, voice) => {
+          if (!isFinal) {
+            interimRef.current = { ...interimRef.current, [speakerNum]: { text, voice } }
+            setInterim(prev => ({ ...prev, [speakerNum]: text }))
+            return
+          }
+          if (speakerNum in interimRef.current) {
+            const rest = { ...interimRef.current }
+            delete rest[speakerNum]
+            interimRef.current = rest
+          }
+          setInterim(prev => {
+            if (!(speakerNum in prev)) return prev
+            const next = { ...prev }
+            delete next[speakerNum]
+            return next
+          })
+          addFinalText(text, speakerNum, voice)
+        },
+
+        onError: (error) => {
+          setCaptureNotice(error)
+          setIsListening(false)
+        },
+
+        onStatusChange: (status) => {
+          // A capture being replaced or torn down no longer drives the controls.
+          if (captureRef.current !== capture) return
+          setAudioStatus(status)
+          // Stay "listening" through a reconnect: audio is buffered and sent once it's back.
+          setIsListening(status === 'active' || status === 'reconnecting')
+        }
+      })
+
+      if (!started && captureRef.current === capture) {
+        // Start failed (permission denied, no AudioWorklet, ...): back to a clean idle state.
+        captureRef.current = null
+        setIsListening(false)
+        setAudioStatus('idle')
+        setInterim({})
+        interimRef.current = {}
+      }
+    } finally {
+      startingRef.current = false
+      setStarting(false)
+    }
   }
 
-  const stopListening = () => {
-    captureRef.current?.stop()
+  const stopListening = async () => {
+    const capture = captureRef.current
+    captureRef.current = null
     setIsListening(false)
-    setInterim({})
+    setAudioStatus('stopped')
     releaseHeldInsights()
-    // Send whatever was said since the last flush.
-    void flushRef.current()
+    if (capture) {
+      stoppingRef.current = capture.stop()
+      // Deepgram's last results arrive while this waits and are added like any other line.
+      await stoppingRef.current
+      stoppingRef.current = null
+    }
+    // Words still not final when Deepgram closed are kept as they were heard.
+    for (const [speakerNum, { text, voice }] of Object.entries(interimRef.current)) {
+      addFinalText(text, Number(speakerNum), voice)
+    }
+    interimRef.current = {}
+    setInterim({})
+    // Send whatever was said since the last flush, after any request still in flight.
+    while (inFlightRef.current) await inFlightRef.current
+    await flushRef.current()
+    // A 409 requeued the lines to resend with the plan: one more try, since the timer has stopped.
+    if (outgoingRef.current.length > 0 && needsContextRef.current) await flushRef.current()
   }
 
   const handleQuery = async (e: React.FormEvent) => {
@@ -470,6 +574,7 @@ export function LiveMonitorPanel() {
     if (!query.trim() || !meetingId) return;
 
     setIsQuerying(true);
+    setQueryError(null);
     try {
       const currentTranscript = transcript.map(transcriptLine).join('\n');
 
@@ -478,10 +583,15 @@ export function LiveMonitorPanel() {
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ meetingId, question: query, transcript: currentTranscript })
       });
-      const data = await res.json();
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        setQueryError(data.error || "Could not answer that question. Try again.");
+        return;
+      }
       setQueryResponse(data.answer);
     } catch (err) {
       console.error("Query error:", err);
+      setQueryError("Could not reach the coach. Check your connection and try again.");
     } finally {
       setIsQuerying(false);
     }
@@ -505,18 +615,34 @@ export function LiveMonitorPanel() {
     setCommitments(prev => prev.map(c => c.id === id ? { ...c, confirmed: !c.confirmed } : c));
   };
 
-  const handleEndMeeting = () => {
-    const fullTranscript = transcript.map(transcriptLine).join("\n");
-    
-    if (!fullTranscript || fullTranscript.trim().length < 10) {
+  // The latest meeting state, for reading after Stop has drained Deepgram's last words.
+  const latestRef = useRef({ transcript, commitments, dealSheet, concessions, peopleForRecap });
+  latestRef.current = { transcript, commitments, dealSheet, concessions, peopleForRecap };
+  const [ending, setEnding] = useState(false);
+
+  const handleEndMeeting = async () => {
+    if (ending) return;
+    if (transcript.map(transcriptLine).join("\n").trim().length < 10) {
       alert('No transcript recorded yet. Please record some of the meeting before ending.');
       return;
     }
 
-    setRecapData(fullTranscript, commitments, { dealSheet, concessions, people: peopleForRecap() });
-    
-    stopListening();
-    router.push("/recap"); 
+    setEnding(true);
+    const stopped = stopListening();
+    // Wait for Deepgram's final results, then one render so they are in state, before the recap reads it.
+    // The last analysis flush can keep running; the recap doesn't need it.
+    if (stoppingRef.current) await stoppingRef.current.catch(() => {});
+    await new Promise((r) => setTimeout(r, 50));
+    void stopped;
+
+    const latest = latestRef.current;
+    const fullTranscript = latest.transcript.map(transcriptLine).join("\n");
+    setRecapData(fullTranscript, latest.commitments, {
+      dealSheet: latest.dealSheet,
+      concessions: latest.concessions,
+      people: latest.peopleForRecap(),
+    });
+    router.push("/recap");
   };
 
   if (!meetingId) {
@@ -524,8 +650,7 @@ export function LiveMonitorPanel() {
   }
 
   // Commitments go to the Commitment Log quietly; the banner is for things to act on now.
-  const interruptInsights = insights.filter(i => i.tier === "interrupt" && !i.faded && i.type !== "commitment");
-  const pauseInsights = insights.filter(i => i.tier === "pause" && !i.faded);
+  const { interrupt: interruptInsights, pause: pauseInsights, query: queryInsights } = tipsByTier(insights);
 
   return (
     <div className="flex flex-col h-full overflow-hidden">
@@ -591,13 +716,14 @@ export function LiveMonitorPanel() {
                 />
                 <button 
                   onClick={isListening ? stopListening : startListening}
-                  className={`px-3 py-1 rounded text-xs font-bold uppercase transition-colors ${
+                  disabled={!isListening && (starting || audioStatus === 'requesting')}
+                  className={`px-3 py-1 rounded text-xs font-bold uppercase transition-colors disabled:opacity-60 disabled:cursor-wait ${
                     isListening 
                       ? "bg-red-500/20 text-red-500 hover:bg-red-500/30" 
                       : "bg-green-500/20 text-green-500 hover:bg-green-500/30"
                   }`}
                 >
-                  {isListening ? "Stop Listening" : "Start Listening"}
+                  {isListening ? "Stop Listening" : starting || audioStatus === 'requesting' ? "Starting…" : "Start Listening"}
                 </button>
               </div>
             </div>
@@ -670,7 +796,7 @@ export function LiveMonitorPanel() {
               )}
             </h3>
             
-            {pauseInsights.length === 0 && (
+            {pauseInsights.length === 0 && queryInsights.length === 0 && (
               <p className="text-neutral-600 text-sm italic">No tactical suggestions yet.</p>
             )}
             
@@ -686,6 +812,23 @@ export function LiveMonitorPanel() {
                 </div>
               ))}
             </div>
+
+            {/* Query Tier: questions to ask when there's a chance, shown quietly */}
+            {queryInsights.length > 0 && (
+              <div className="mt-4">
+                <h4 className="text-[10px] font-bold uppercase text-indigo-400/70 tracking-wider mb-1.5">Ask them</h4>
+                <ul className="space-y-1.5">
+                  {queryInsights.map(insight => (
+                    <li key={insight.id} className="group flex items-start gap-2 text-sm text-indigo-200/80">
+                      <span aria-hidden className="text-indigo-500">?</span>
+                      <span className="flex-1">{insight.text}</span>
+                      <InsightFeedback vote={votes[insight.id]} onVote={(v) => voteOnInsight(insight, v)} />
+                      <button onClick={() => dismissInsight(insight.id)} aria-label="Dismiss" className="text-indigo-500 hover:text-indigo-300 opacity-0 group-hover:opacity-100 focus-visible:opacity-100 transition-opacity">✕</button>
+                    </li>
+                  ))}
+                </ul>
+              </div>
+            )}
           </div>
 
           <DealSheet terms={dealSheet} concessions={concessions} nameOfVoice={nameOfVoice} />
@@ -737,7 +880,9 @@ export function LiveMonitorPanel() {
             </button>
           </form>
           <div className="flex-1 mt-3 overflow-y-auto text-sm text-neutral-300 custom-scrollbar">
-            {queryResponse ? (
+            {queryError ? (
+              <div role="alert" className="text-amber-300">{queryError}</div>
+            ) : queryResponse ? (
               <div className="animate-in fade-in text-indigo-200">{queryResponse}</div>
             ) : (
               <span className="text-neutral-600 italic">Query responses will appear here...</span>
@@ -747,9 +892,10 @@ export function LiveMonitorPanel() {
         
         <button 
           onClick={handleEndMeeting}
-          className="w-48 bg-rose-600 hover:bg-rose-500 text-white rounded-xl font-bold transition-colors flex items-center justify-center text-center shadow-lg shadow-rose-900/20"
+          disabled={ending}
+          className="w-48 bg-rose-600 hover:bg-rose-500 disabled:opacity-60 text-white rounded-xl font-bold transition-colors flex items-center justify-center text-center shadow-lg shadow-rose-900/20"
         >
-          End Meeting &<br/>Generate Recap
+          {ending ? "Ending…" : <>End Meeting &<br/>Generate Recap</>}
         </button>
       </div>
 

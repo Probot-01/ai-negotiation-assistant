@@ -65,3 +65,30 @@ describe("enforceEnvOnStartup", () => {
     expect(exit).not.toHaveBeenCalled();
   });
 });
+
+describe("checkEnv optional settings", () => {
+  it("rejects malformed retention, cost cap, proxy hops, cookie and log settings", () => {
+    const report = checkEnv({
+      ...FULL,
+      MEETING_RETENTION_DAYS: "ninety",
+      MEETING_COST_CAP_USD: "-1",
+      TRUST_PROXY_HOPS: "yes",
+      COOKIE_SECURE: "maybe",
+      LOG_LEVEL: "loud",
+    });
+    expect(report.ok).toBe(false);
+    expect(report.invalid).toHaveLength(5);
+  });
+
+  it("accepts valid values", () => {
+    const report = checkEnv({
+      ...FULL,
+      MEETING_RETENTION_DAYS: "0",
+      MEETING_COST_CAP_USD: "2.5",
+      TRUST_PROXY_HOPS: "1",
+      COOKIE_SECURE: "true",
+      LOG_LEVEL: "debug",
+    });
+    expect(report).toEqual({ ok: true, missing: [], invalid: [], warnings: [] });
+  });
+});

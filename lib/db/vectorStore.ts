@@ -15,20 +15,52 @@
  *    We just drop the entire collection in one operation, ensuring complete data destruction.
  */
 
-import { ChromaClient, Collection } from "chromadb";
+import { ChromaClient, Collection, type EmbeddingFunction, type Where } from "chromadb";
 import type { DocumentChunk, DocumentChunkMetadata } from "@/types/chunk";
 import { touchMeetingActivity } from "@/lib/privacy/activity";
 
 let _client: ChromaClient | null = null;
 
+/**
+ * Connection settings from CHROMA_HOST / CHROMA_PORT. CHROMA_HOST may also be a
+ * full URL (e.g. https://chroma.example.com), in which case its scheme and port win.
+ */
+export function chromaConnection(
+  env: Record<string, string | undefined> = process.env
+): { host: string; port: number; ssl: boolean } {
+  const rawHost = env.CHROMA_HOST?.trim() || "localhost";
+  const envPort = Number(env.CHROMA_PORT) || undefined;
+  if (/^https?:\/\//i.test(rawHost)) {
+    try {
+      const url = new URL(rawHost);
+      const ssl = url.protocol === "https:";
+      return { host: url.hostname, port: Number(url.port) || envPort || (ssl ? 443 : 8000), ssl };
+    } catch {
+      // Fall through and treat it as a bare host name.
+    }
+  }
+  return { host: rawHost, port: envPort ?? 8000, ssl: false };
+}
+
 function getClient(): ChromaClient {
   if (!_client) {
-    _client = new ChromaClient({
-      path: `http://${process.env.CHROMA_HOST ?? "localhost"}:${process.env.CHROMA_PORT ?? "8000"}`,
-    });
+    _client = new ChromaClient(chromaConnection());
   }
   return _client;
 }
+
+/**
+ * We always pass precomputed embeddings (lib/rag/embedder), so Chroma never needs its
+ * own embedder. Without an explicit function chromadb v3 would dynamically import
+ * @chroma-core/default-embed and load a second model. getOrCreateCollection accepts
+ * null; getCollection only takes a function, so it gets this stub, which refuses to embed.
+ */
+const NO_EMBEDDER: EmbeddingFunction = {
+  name: "negotiationiq-precomputed",
+  async generate() {
+    throw new Error("Embeddings are computed by lib/rag/embedder and passed in explicitly.");
+  },
+};
 
 /**
  * Creates or retrieves a ChromaDB collection scoped to a specific meeting.
@@ -38,7 +70,21 @@ export async function getOrCreateCollection(meetingId: string): Promise<Collecti
   const name = `meeting_${meetingId}`;
   // Cosine distance suits sentence embeddings (MiniLM vectors are normalised).
   // The space is fixed at creation, so collections made before this change keep L2.
-  return await client.getOrCreateCollection({ name, configuration: { hnsw: { space: "cosine" } } });
+  return await client.getOrCreateCollection({
+    name,
+    configuration: { hnsw: { space: "cosine" } },
+    embeddingFunction: null,
+  });
+}
+
+/** The meeting's collection, or null when nothing has been stored for it yet. */
+async function getExistingCollection(meetingId: string): Promise<Collection | null> {
+  try {
+    return await getClient().getCollection({ name: `meeting_${meetingId}`, embeddingFunction: NO_EMBEDDER });
+  } catch (error) {
+    if (isNotFound(error)) return null;
+    throw error;
+  }
 }
 
 /**
@@ -62,6 +108,9 @@ export async function upsertChunks(meetingId: string, chunks: DocumentChunk[]): 
         sourceType: c.metadata.sourceType,
       };
       if (c.metadata.sourceDate) meta.sourceDate = c.metadata.sourceDate;
+      // Uploaded documents carry their file name so retrieved excerpts can say where they came from.
+      const filename = (c.metadata as StoredChunkMetadata).filename;
+      if (typeof filename === "string" && filename) meta.filename = filename.slice(0, 255);
       if (c.metadata.entityIds && c.metadata.entityIds.length > 0) {
         meta.entityIds = JSON.stringify(c.metadata.entityIds);
       }
@@ -70,8 +119,12 @@ export async function upsertChunks(meetingId: string, chunks: DocumentChunk[]): 
   });
 }
 
+/** Chunk metadata as stored: the domain metadata plus the uploaded file name, if any. */
+export type StoredChunkMetadata = DocumentChunkMetadata & { filename?: string };
+
 // Extend DocumentChunk with a score for retrieval results
 export interface ScoredDocumentChunk extends DocumentChunk {
+  metadata: StoredChunkMetadata;
   score: number;
 }
 
@@ -86,17 +139,22 @@ export function distanceToScore(distance: number, isCosine: boolean): number {
 
 /**
  * Performs similarity search, returning the topK most similar chunks.
+ * `where` optionally filters on stored metadata (e.g. { sourceType: "upload" }).
+ * A meeting with nothing stored yet returns [] without creating a collection.
  */
 export async function queryChunks(
   meetingId: string, 
   queryEmbedding: number[], 
-  topK: number = 10
+  topK: number = 10,
+  where?: Where
 ): Promise<ScoredDocumentChunk[]> {
-  const collection = await getOrCreateCollection(meetingId);
+  const collection = await getExistingCollection(meetingId);
+  if (!collection) return [];
   
   const results = await collection.query({
     queryEmbeddings: [queryEmbedding],
     nResults: topK,
+    ...(where ? { where } : {}),
     include: ["documents", "metadatas", "distances"] as ("documents" | "metadatas" | "distances")[],
   });
 
@@ -110,12 +168,13 @@ export async function queryChunks(
     const meta = metadatas[i] ?? {};
     
     // Reconstruct our typed DocumentChunkMetadata
-    const parsedMetadata: DocumentChunkMetadata = {
+    const parsedMetadata: StoredChunkMetadata = {
       sourceId: meta.sourceId as string,
       sourceType: meta.sourceType as DocumentChunkMetadata["sourceType"],
       sourceDate: meta.sourceDate as string | undefined,
       entityIds: meta.entityIds ? JSON.parse(meta.entityIds as string) : [],
     };
+    if (typeof meta.filename === "string") parsedMetadata.filename = meta.filename;
 
     return {
       id,

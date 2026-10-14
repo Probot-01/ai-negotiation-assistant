@@ -27,9 +27,8 @@ export interface AudioCaptureOptions {
   onPause?: () => void
 }
 
-const SAMPLE_RATE = 16000
-/** ~100 ms of audio per message to Deepgram. */
-const BLOCK_FRAMES = 1600
+/** Audio kept while reconnecting to Deepgram, in seconds. */
+const RECONNECT_BUFFER_SECONDS = 60
 
 export function deepgramParams(mode: CaptureMode, sampleRate: number): Record<string, string> {
   return {
@@ -63,9 +62,12 @@ export class AudioCapture {
   private stream: DeepgramStream | null = null
   private workletUrl: string | null = null
   private stopped = false
+  private stopping: Promise<void> | null = null
 
-  async start(options: AudioCaptureOptions) {
+  /** Resolves true once audio is flowing to Deepgram, false if capture couldn't start. */
+  async start(options: AudioCaptureOptions): Promise<boolean> {
     this.stopped = false
+    this.stopping = null
     options.onStatusChange('requesting')
 
     try {
@@ -77,7 +79,7 @@ export class AudioCapture {
       this.micStream.getAudioTracks()[0]?.addEventListener('ended', () => {
         if (this.stopped) return
         options.onError('The microphone was disconnected. Transcription stopped.')
-        this.stop()
+        void this.stop()
         options.onStatusChange('stopped')
       })
 
@@ -86,7 +88,10 @@ export class AudioCapture {
       const mode: CaptureMode = this.tabStream ? 'two-channel' : 'mic-only'
       options.onModeChange?.(mode)
 
-      this.audioContext = new AudioContext({ sampleRate: SAMPLE_RATE })
+      // The device's own rate: Firefox can't connect a 48 kHz mic to a 16 kHz context.
+      // Deepgram is told the real rate (deepgramParams), so no resampling is needed.
+      this.audioContext = new AudioContext()
+      const sampleRate = this.audioContext.sampleRate
       if (!this.audioContext.audioWorklet) {
         throw new Error('This browser does not support AudioWorklet. Use a recent Chrome or Edge.')
       }
@@ -100,7 +105,8 @@ export class AudioCapture {
         channelCount: channels,
         channelCountMode: 'explicit',
         channelInterpretation: 'discrete',
-        processorOptions: { channels, blockFrames: BLOCK_FRAMES },
+        // ~100 ms of audio per message to Deepgram.
+        processorOptions: { channels, blockFrames: Math.round(sampleRate / 10) },
       })
 
       const micSource = this.audioContext.createMediaStreamSource(this.micStream)
@@ -118,9 +124,11 @@ export class AudioCapture {
       this.workletNode.connect(mute).connect(this.audioContext.destination)
 
       const echo = new EchoFilter()
+      let reconnecting = false
       this.stream = new DeepgramStream({
         getKey: options.getDeepgramKey,
-        params: deepgramParams(mode, this.audioContext.sampleRate),
+        params: deepgramParams(mode, sampleRate),
+        maxBufferBytes: sampleRate * 2 * channels * RECONNECT_BUFFER_SECONDS,
         onResult: (result) => {
           const speakerNum = speakerFor(mode, result)
           if (result.isFinal && mode === 'two-channel') {
@@ -136,6 +144,11 @@ export class AudioCapture {
         },
         onUtteranceEnd: () => options.onPause?.(),
         onStateChange: (state) => {
+          if (state === 'open' && reconnecting && mode === 'mic-only') {
+            // A new connection numbers the voices afresh, so "Speaker 1" may now be someone else.
+            options.onNotice?.('Transcription reconnected. Speaker numbers may have changed, so check the speaker names.')
+          }
+          reconnecting = state === 'reconnecting'
           if (state === 'open') options.onStatusChange('active')
           else if (state === 'reconnecting') options.onStatusChange('reconnecting')
           else if (state === 'connecting') options.onStatusChange('requesting')
@@ -143,7 +156,7 @@ export class AudioCapture {
         },
         onFatal: (message) => {
           options.onError(message)
-          this.stop()
+          void this.stop()
           options.onStatusChange('stopped')
         },
       })
@@ -153,15 +166,17 @@ export class AudioCapture {
       }
 
       await this.stream.start()
+      return !this.stopped
     } catch (err) {
       console.error('[AudioCapture] Error:', err)
-      this.stop()
+      void this.stop()
       if (err instanceof Error && err.name === 'NotAllowedError') {
         options.onError('Microphone permission was denied. Allow it in the browser and try again.')
       } else {
         options.onError((err instanceof Error && err.message) || 'Audio capture failed')
       }
       options.onStatusChange('idle')
+      return false
     }
   }
 
@@ -191,9 +206,14 @@ export class AudioCapture {
     return stream
   }
 
-  stop() {
+  /**
+   * Stops recording at once, then waits (up to ~2 s) for Deepgram's last results, which still
+   * arrive through onTranscript. Calling it again while it waits returns the same promise.
+   */
+  stop(): Promise<void> {
+    if (this.stopping) return this.stopping
     this.stopped = true
-    this.stream?.stop()
+    const stream = this.stream
     if (this.workletNode) this.workletNode.port.onmessage = null
     this.workletNode?.disconnect()
     this.micStream?.getTracks().forEach(t => t.stop())
@@ -207,5 +227,9 @@ export class AudioCapture {
     this.tabStream = null
     this.audioContext = null
     this.workletUrl = null
+    this.stopping = (stream?.stop() ?? Promise.resolve()).finally(() => {
+      this.stopping = null
+    })
+    return this.stopping
   }
 }

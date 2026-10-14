@@ -16,6 +16,8 @@ export interface RateLimitRule {
   windowMs: number;
 }
 
+import { clientIp } from "./clientIp";
+
 const MINUTE = 60_000;
 
 /**
@@ -25,9 +27,10 @@ const MINUTE = 60_000;
 export function rateLimitRuleFor(pathname: string, method: string): RateLimitRule | null {
   if (!pathname.startsWith("/api/")) return null;
   if (pathname === "/api/auth/login") return { bucket: "login", limit: 10, windowMs: MINUTE };
+  // Each token request creates a real Deepgram key, and the route is a GET, so it is limited before reads are let through.
+  if (pathname === "/api/deepgram/token") return { bucket: "deepgram", limit: 30, windowMs: MINUTE };
   if (method === "GET" || method === "HEAD" || method === "OPTIONS") return null;
   if (pathname === "/api/analyze") return { bucket: "analyze", limit: 240, windowMs: MINUTE };
-  if (pathname === "/api/deepgram/token") return { bucket: "deepgram", limit: 30, windowMs: MINUTE };
   return { bucket: "api", limit: 60, windowMs: MINUTE };
 }
 
@@ -77,11 +80,9 @@ export function resetRateLimits(): void {
   windows.clear();
 }
 
-/** Best-effort client IP: the first x-forwarded-for hop, then x-real-ip. */
+/** The client address for rate limiting; see clientIp for when X-Forwarded-For is trusted. */
 export function clientKey(headers: Headers, ip?: string): string {
-  if (ip) return ip;
-  const forwarded = headers.get("x-forwarded-for")?.split(",")[0]?.trim();
-  return forwarded || headers.get("x-real-ip")?.trim() || "local";
+  return clientIp(headers, ip);
 }
 
 export function rateLimitDisabled(): boolean {

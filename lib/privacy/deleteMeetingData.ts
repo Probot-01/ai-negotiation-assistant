@@ -3,9 +3,10 @@ import { deleteMeetingCollection, meetingCollectionExists } from "@/lib/db/vecto
 import { meetingDataPath } from "@/lib/security/meetingId";
 import { clearLiveSession } from "@/lib/agents/liveSessionStore";
 import { deleteMeetingUsage } from "@/lib/observability/usage";
+import { markMeetingDeleted } from "@/lib/privacy/tombstones";
 
 /** Every folder under data/ that holds one <meetingId>.json per meeting. */
-export const MEETING_DATA_SUBDIRS = ["graphs", "outcomes", "consent", "feedback", "activity", "usage", "followups"] as const;
+export const MEETING_DATA_SUBDIRS = ["graphs", "outcomes", "consent", "feedback", "activity", "usage", "followups", "recaps"] as const;
 
 const CHROMA_ATTEMPTS = 3;
 const CHROMA_RETRY_DELAY_MS = 500;
@@ -50,6 +51,8 @@ async function deleteSearchIndex(meetingId: string, retryDelayMs: number): Promi
  * and the live session held in memory.
  * The search index goes first; if Chroma can't confirm it is gone this throws and leaves the
  * files alone, so a failed delete can simply be retried.
+ * The meeting is tombstoned first, so a Claude call or ingest still running for it can't write
+ * anything back afterwards (lib/privacy/tombstones.ts).
  * Throws on an invalid meetingId (via meetingDataPath) before deleting anything.
  */
 export async function deleteMeetingData(
@@ -57,6 +60,7 @@ export async function deleteMeetingData(
   { retryDelayMs = CHROMA_RETRY_DELAY_MS }: { retryDelayMs?: number } = {}
 ): Promise<DeleteResult> {
   const paths = MEETING_DATA_SUBDIRS.map((subdir) => [subdir, meetingDataPath(subdir, meetingId)] as const);
+  markMeetingDeleted(meetingId);
 
   const removedSearchIndex = await deleteSearchIndex(meetingId, retryDelayMs);
   // The live coach's in-memory transcript and deal sheet for this meeting.

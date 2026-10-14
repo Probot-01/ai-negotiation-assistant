@@ -6,7 +6,7 @@ NegotiationIQ runs as **one long-lived Node server plus a ChromaDB server**, wit
 
 | Where | What | How to keep it |
 | --- | --- | --- |
-| `/app/data` in the app container | Knowledge graphs, outcomes, consent log (`data/graphs`, `data/outcomes`, `data/consent`) | Volume mounted at `/app/data` |
+| `/app/data` in the app container | Everything stored per meeting: knowledge graphs, outcomes, consent log, saved recaps, follow-ups, tip feedback, activity times and Claude usage (`data/graphs`, `outcomes`, `consent`, `recaps`, `followups`, `feedback`, `activity`, `usage`) | Volume mounted at `/app/data` |
 | ChromaDB `/data` | Embedded meeting documents | Volume on the Chroma service |
 | App memory | Live meeting sessions | Run **exactly one** app instance. A restart mid-meeting drops that live session. |
 
@@ -22,8 +22,14 @@ Set these on the app service. `.env.example` has the same list with comments.
 | `TAVILY_API_KEY` | No | Web search for pre-meeting research. Without it research has no sources. |
 | `DEEPGRAM_PROJECT_ID` | No | Saves one Deepgram API call per meeting. |
 | `CHROMA_HOST` / `CHROMA_PORT` | No | Defaults `localhost` / `8000`. Point them at your Chroma service. |
+| `TRUST_PROXY_HOPS` | No | How many proxies in front of the app add to `X-Forwarded-For`. Rate limits and the login lockout use the client address that the last of those proxies recorded. Default `0` ignores the header, because a client can set it to anything; every client then shares one rate-limit bucket. Use `1` on Railway or behind one reverse proxy. |
+| `COOKIE_SECURE` | No | Defaults to on in production, so the login cookie is only sent over HTTPS. Over plain HTTP the browser drops it and login loops back to `/login`; set `false` only for a first test before HTTPS is set up. |
+| `MEETING_RETENTION_DAYS` | No | Meetings with no activity for this many days are deleted. Default `90`; `0` turns it off. |
+| `MEETING_COST_CAP_USD` | No | Refuses further Claude calls for a meeting once it has spent this many US dollars. Unset means no cap. |
+| `LOG_LEVEL` | No | `debug`, `info` (default), `warn` or `error`. Logs are one JSON object per line. |
+| `RATE_LIMIT_DISABLED` | No | `1` turns off the per-IP API rate limit (load tests only). |
 
-When the server starts, `instrumentation.ts` runs `lib/env.ts`. In production, a missing required variable or a bad `CHROMA_PORT` **stops the server** with a message naming the problem, so a bad deploy fails health checks instead of failing on the first request. In development it only logs warnings.
+When the server starts, `instrumentation.ts` runs `lib/env.ts`. In production, a missing required variable or a malformed optional one (a bad `CHROMA_PORT`, `MEETING_RETENTION_DAYS`, `MEETING_COST_CAP_USD`, `TRUST_PROXY_HOPS`, `COOKIE_SECURE` or `LOG_LEVEL`) **stops the server** with a message naming the problem, so a bad deploy fails health checks instead of failing on the first request. In development it only logs warnings.
 
 ## Health checks
 
@@ -39,6 +45,7 @@ When the server starts, `instrumentation.ts` runs `lib/env.ts`. In production, a
 3. **App service settings:**
    - Variables: the required ones above, plus
      `CHROMA_HOST=${{chroma.RAILWAY_PRIVATE_DOMAIN}}` and `CHROMA_PORT=8000` (rename `chroma` to whatever you called the service).
+   - Add `TRUST_PROXY_HOPS=1`, so rate limits see each visitor's address from Railway's proxy.
    - Add `RAILWAY_RUN_UID=0`. Railway mounts volumes as root, and the image runs as the `node` user, so without this the app can't write to the volume.
    - Volume mounted at `/app/data`.
    - Replicas: 1.
@@ -55,7 +62,9 @@ docker compose up -d --build
 curl localhost:3000/api/health?ready=1
 ```
 
-`docker-compose.yml` runs the app and `chromadb/chroma:1.5.9`, sets `CHROMA_HOST=chroma`, and keeps both data folders in named volumes (`app-data`, `chroma-data`). Put a TLS proxy (Caddy, nginx, Cloudflare Tunnel) in front of port 3000. Browsers only allow microphone and screen capture on HTTPS or localhost.
+`docker-compose.yml` runs the app and `chromadb/chroma:1.5.9`, sets `CHROMA_HOST=chroma`, and keeps both data folders in named volumes (`app-data`, `chroma-data`). Put a TLS proxy (Caddy, nginx, Cloudflare Tunnel) in front of port 3000 and set `TRUST_PROXY_HOPS=1`. Browsers only allow microphone and screen capture on HTTPS or localhost.
+
+Before the proxy is in place, `http://<server-ip>:3000` will not keep you logged in: the login cookie is HTTPS-only in production. For a quick first check, set `COOKIE_SECURE=false`, and remove it once HTTPS works.
 
 ## The image
 
@@ -74,19 +83,11 @@ docker run -p 3000:3000 --env-file .env -v negotiationiq-data:/app/data negotiat
 
 ## CI
 
-The GitHub Actions workflow (`.github/workflows/ci.yml`) runs the type-check, lint, `npm test` and `npm run build`. No secrets are needed: the tests mock every external service, and env validation is skipped during `next build`.
+The GitHub Actions workflow (`.github/workflows/ci.yml`) has three jobs, and none needs secrets:
 
-To also catch Dockerfile breakage before a deploy, add this job to the workflow:
-
-```yaml
-  docker:
-    runs-on: ubuntu-latest
-    timeout-minutes: 20
-    steps:
-      - uses: actions/checkout@v4
-      - name: Build production image
-        run: docker build -t negotiationiq:ci .
-```
+- `check`: type-check, lint, `npm test` and `npm run build`. The tests mock every external service, and env validation is skipped during `next build`.
+- `e2e`: the Playwright browser tests (`npm run test:e2e`), with Claude, Deepgram, Tavily and ChromaDB faked.
+- `docker`: builds the production image, so Dockerfile breakage shows up before a deploy.
 
 ## Backups
 

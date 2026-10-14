@@ -19,7 +19,8 @@
 import { pipeline, type FeatureExtractionPipeline } from '@xenova/transformers';
 import type { DocumentChunk } from '@/types/chunk';
 
-const BATCH_SIZE = 100;
+// Small enough that padding every text to the longest in the batch stays cheap.
+const BATCH_SIZE = 32;
 
 let _embedder: FeatureExtractionPipeline | null = null;
 async function getEmbedder(): Promise<FeatureExtractionPipeline> {
@@ -51,11 +52,16 @@ async function embedBatchWithRetry(texts: string[]): Promise<number[][]> {
   // }
 
   // [LOCAL EMBEDDING - TEMPORARY]
+  if (texts.length === 0) return [];
   const embedder = await getEmbedder();
+  // One forward pass for the whole batch: the output is a [texts.length, dim] tensor,
+  // flattened row by row, so row i is the embedding of texts[i].
+  const output = await embedder(texts, { pooling: 'mean', normalize: true });
+  const dim = output.dims[output.dims.length - 1];
+  const data = output.data as Float32Array;
   const results: number[][] = [];
-  for (const text of texts) {
-    const output = await embedder(text, { pooling: 'mean', normalize: true });
-    results.push(Array.from(output.data) as number[]);
+  for (let i = 0; i < texts.length; i++) {
+    results.push(Array.from(data.subarray(i * dim, (i + 1) * dim)));
   }
   return results;
 }
