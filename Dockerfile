@@ -22,13 +22,15 @@ ENV NODE_ENV=production \
 COPY --from=build --chown=node:node /app/package.json /app/next.config.mjs ./
 COPY --from=build --chown=node:node /app/node_modules ./node_modules
 COPY --from=build --chown=node:node /app/.next ./.next
-RUN mkdir -p data/graphs data/outcomes && chown -R node:node data
+# npm run smoke / backup / restore, for use from a shell on the server (railway ssh).
+COPY --from=build --chown=node:node /app/scripts ./scripts
+RUN mkdir -p data/graphs data/outcomes backups && chown -R node:node data backups
 
 USER node
 
 # Bake the local embedding model into the image so the first upload doesn't wait on a download.
 # Non-fatal: if Hugging Face is unreachable at build time, the model downloads on first use instead.
-RUN node --input-type=module -e "import { pipeline } from '@xenova/transformers'; await pipeline('feature-extraction', 'Xenova/all-MiniLM-L6-v2');" \
+RUN node --input-type=module -e "import { pipeline } from '@huggingface/transformers'; await pipeline('feature-extraction', 'Xenova/all-MiniLM-L6-v2');" \
   || echo "Embedding model not pre-downloaded; it will download on first use."
 
 EXPOSE 3000

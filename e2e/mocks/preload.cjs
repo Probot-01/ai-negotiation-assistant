@@ -5,7 +5,7 @@
  *   - Tavily (api.tavily.com): two canned search results
  *   - Deepgram REST (api.deepgram.com): a project and a temporary key
  *   - ChromaDB (the "chromadb" package): an in-memory store
- *   - Local embeddings (the "@xenova/transformers" package): deterministic hash vectors
+ *   - Local embeddings (the "@huggingface/transformers" package): deterministic hash vectors
  * Every fake call is appended to E2E_CALL_LOG (one JSON object per line) so tests can assert on them.
  */
 const Module = require("module");
@@ -118,7 +118,7 @@ globalThis.fetch = async function mockedFetch(input, init) {
   return realFetch(input, init);
 };
 
-// ── chromadb and @xenova/transformers ─────────────────────────────────────
+// ── chromadb and @huggingface/transformers ─────────────────────────────────────
 
 const collections = new Map();
 
@@ -217,7 +217,7 @@ Module.register(require("url").pathToFileURL(require("path").join(__dirname, "lo
 const originalLoad = Module._load;
 Module._load = function (request, parent, isMain) {
   if (request === "chromadb") return chromaFake;
-  if (request === "@xenova/transformers") return transformersFake;
+  if (request === "@huggingface/transformers") return transformersFake;
   return originalLoad.call(this, request, parent, isMain);
 };
 

@@ -4,7 +4,7 @@ import { defineConfig } from "vitest/config";
 /** `npm run eval`: calls the real Claude API, so it is kept apart from `npm test`. */
 export default defineConfig({
   resolve: {
-    alias: { "@": path.resolve(__dirname, ".") },
+    alias: { "@": path.resolve(import.meta.dirname, ".") },
   },
   test: {
     environment: "node",

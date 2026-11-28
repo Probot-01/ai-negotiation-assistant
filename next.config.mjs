@@ -1,7 +1,7 @@
 /** @type {import('next').NextConfig} */
 const nextConfig = {
   /**
-   * chromadb and its peer @chroma-core/default-embed are Node.js-only server
+   * chromadb and the local embedding stack are Node.js-only server
    * packages. Webpack must not try to bundle them for the browser/edge runtime.
    * We alias the problematic sub-dependency to false on the client bundle.
    */
@@ -11,7 +11,7 @@ const nextConfig = {
         ...config.resolve.alias,
         // Prevent chromadb from being bundled client-side
         chromadb: false,
-        "@chroma-core/default-embed": false,
+        "@huggingface/transformers": false,
         // Also exclude other node-only modules that leak through
         "onnxruntime-node": false,
       };
@@ -31,12 +31,9 @@ const nextConfig = {
     return config;
   },
 
-  // Treat chromadb and ML dependencies as external packages (Node.js server only)
-  experimental: {
-    // Runs instrumentation.ts at server start (schedules the meeting-data retention sweep).
-    instrumentationHook: true,
-    serverComponentsExternalPackages: ["chromadb", "@chroma-core/default-embed", "@xenova/transformers", "onnxruntime-node", "pdf-parse"],
-  },
+  // Treat chromadb and ML dependencies as external packages (Node.js server only).
+  // instrumentation.ts (the meeting-data retention sweep) runs by default since Next.js 15.
+  serverExternalPackages: ["chromadb", "@huggingface/transformers", "onnxruntime-node", "sharp", "pdf-parse"],
 
   // Basic hardening headers. The microphone is only needed by this app's own pages.
   async headers() {

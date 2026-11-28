@@ -16,7 +16,7 @@
 // }
 
 // [LOCAL EMBEDDING - TEMPORARY]
-import { pipeline, type FeatureExtractionPipeline } from '@xenova/transformers';
+import { pipeline, type FeatureExtractionPipeline } from '@huggingface/transformers';
 import type { DocumentChunk } from '@/types/chunk';
 
 // Small enough that padding every text to the longest in the batch stays cheap.
@@ -25,7 +25,7 @@ const BATCH_SIZE = 32;
 let _embedder: FeatureExtractionPipeline | null = null;
 async function getEmbedder(): Promise<FeatureExtractionPipeline> {
   if (!_embedder) {
-    _embedder = (await pipeline('feature-extraction', 'Xenova/all-MiniLM-L6-v2')) as FeatureExtractionPipeline;
+    _embedder = (await pipeline('feature-extraction', 'Xenova/all-MiniLM-L6-v2', { dtype: 'q8' })) as FeatureExtractionPipeline;
   }
   return _embedder;
 }

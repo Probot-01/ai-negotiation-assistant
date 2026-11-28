@@ -11,7 +11,7 @@ export async function middleware(req: NextRequest) {
   // Rate limit first, so password guessing on /api/auth/login is throttled too.
   const rule = rateLimitDisabled() ? null : rateLimitRuleFor(pathname, req.method);
   if (rule) {
-    const result = checkRateLimit(clientKey(req.headers, req.ip), rule);
+    const result = checkRateLimit(clientKey(req.headers), rule);
     if (!result.allowed) {
       return NextResponse.json(
         { error: "Too many requests. Wait a moment and try again." },

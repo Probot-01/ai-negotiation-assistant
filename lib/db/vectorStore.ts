@@ -52,7 +52,7 @@ function getClient(): ChromaClient {
 /**
  * We always pass precomputed embeddings (lib/rag/embedder), so Chroma never needs its
  * own embedder. Without an explicit function chromadb v3 would dynamically import
- * @chroma-core/default-embed and load a second model. getOrCreateCollection accepts
+ * @chroma-core/default-embed (not installed) and warn. getOrCreateCollection accepts
  * null; getCollection only takes a function, so it gets this stub, which refuses to embed.
  */
 const NO_EMBEDDER: EmbeddingFunction = {

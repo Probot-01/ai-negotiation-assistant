@@ -17,7 +17,7 @@ export async function POST(req: NextRequest) {
     return NextResponse.json({ error: "APP_ACCESS_PASSWORD is not set" }, { status: 503 });
   }
 
-  const client = clientKey(req.headers, req.ip);
+  const client = clientKey(req.headers);
   const retryAfterMs = loginRetryAfterMs(client);
   if (retryAfterMs > 0) {
     return NextResponse.json(
