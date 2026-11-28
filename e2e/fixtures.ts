@@ -93,6 +93,9 @@ export const test = base.extend<Fixtures>({
       ws.onMessage((message) => {
         if (typeof message === "string") return; // KeepAlive / CloseStream
         frames++;
+        // Like real Deepgram, answer streamed audio about once a second even when nobody speaks,
+        // so the app's dead-socket check sees a live connection.
+        if (frames % 10 === 0) ws.send(deepgramResult("", { isFinal: false }));
         audioWaiters.forEach((resolve) => resolve());
         audioWaiters = [];
       });

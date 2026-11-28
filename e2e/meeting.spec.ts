@@ -83,10 +83,20 @@ test.describe("a full meeting", () => {
     await expect(page.getByText("Second line after reconnecting.")).toBeVisible();
     await expect(page.getByText("First line before the drop.")).toBeVisible();
 
-    // A refresh mid-meeting keeps the transcript.
+    // A refresh mid-meeting asks first, then keeps the transcript and offers to carry on.
+    let warned = false;
+    page.once("dialog", (d) => {
+      warned = d.type() === "beforeunload";
+      void d.accept();
+    });
     await page.reload();
     await expect(page.getByText("First line before the drop.")).toBeVisible();
     await expect(page.getByText("Second line after reconnecting.")).toBeVisible();
+    expect(warned).toBe(true);
+    await expect(page.getByText("Listening stopped when the page reloaded.")).toBeVisible();
+    await page.getByRole("button", { name: "Start listening again" }).click();
+    await expect.poll(() => deepgram.connections(), { timeout: 15_000 }).toBe(3);
+    await expect(page.getByText("Listening stopped when the page reloaded.")).toHaveCount(0);
   });
 
   test("the privacy page deletes the open meeting's data", async ({ authedPage: page }) => {

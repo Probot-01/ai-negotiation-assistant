@@ -28,7 +28,23 @@ export interface LiveSnapshot {
   concessions: Concession[];
   /** The coach's read of each named person on their side. */
   people: PersonRead[];
+  /** Listening was on when this was saved: after a reload the screen offers to carry on. */
+  wasListening?: boolean;
+  /** Final lines not yet sent to the live coach; sent after the reload. */
+  queued?: QueuedLine[];
+  /** Seconds of audio times channels sent to Deepgram so far, for the meeting's cost. */
+  audioChannelSeconds?: number;
 }
+
+/** A final line waiting to go to the live coach. */
+export interface QueuedLine {
+  speakerId: number;
+  voice?: number;
+  text: string;
+}
+
+const isQueuedLine = (q: unknown): q is QueuedLine =>
+  !!q && typeof q === "object" && typeof (q as QueuedLine).speakerId === "number" && typeof (q as QueuedLine).text === "string";
 
 const KEY_PREFIX = "negoiq-live:";
 
@@ -48,6 +64,12 @@ export function loadLiveSnapshot(meetingId: string): LiveSnapshot | null {
       walkAway: snap.walkAway ?? null,
       concessions: Array.isArray(snap.concessions) ? snap.concessions : [],
       people: Array.isArray(snap.people) ? snap.people : [],
+      wasListening: snap.wasListening === true,
+      queued: Array.isArray(snap.queued) ? snap.queued.filter(isQueuedLine) : [],
+      audioChannelSeconds:
+        typeof snap.audioChannelSeconds === "number" && Number.isFinite(snap.audioChannelSeconds) && snap.audioChannelSeconds > 0
+          ? snap.audioChannelSeconds
+          : 0,
     };
   } catch {
     return null;

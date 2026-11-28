@@ -3,8 +3,11 @@
  *
  * One live Deepgram connection that survives network blips: KeepAlive during silence,
  * automatic reconnect with a fresh temporary key and backoff, and audio buffered while
- * reconnecting so nothing said during the gap is lost. Browser-agnostic so it can be tested
- * with a fake socket.
+ * reconnecting so nothing said during the gap is lost. While the device is offline it waits
+ * for the network to come back (without using up reconnect attempts) and reconnects at once
+ * when it does. A socket that stays "open" but stops answering (a half-dead connection after
+ * Wi-Fi changes) is noticed and replaced, and the audio it swallowed is sent again.
+ * Browser-agnostic so it can be tested with a fake socket and a fake network.
  */
 
 export interface WebSocketLike {
@@ -28,6 +31,23 @@ export interface DeepgramResult {
 
 export type StreamState = "connecting" | "open" | "reconnecting" | "closed";
 
+/** Whether the device has a network, and a way to hear when it comes back. */
+export interface NetworkMonitor {
+  isOnline(): boolean;
+  /** Calls `cb` each time the device comes back online; returns an unsubscribe function. */
+  onOnline(cb: () => void): () => void;
+}
+
+/** The browser's view of the network (navigator.onLine and the window "online" event). */
+export const browserNetwork: NetworkMonitor = {
+  isOnline: () => typeof navigator === "undefined" || navigator.onLine !== false,
+  onOnline: (cb) => {
+    if (typeof window === "undefined") return () => {};
+    window.addEventListener("online", cb);
+    return () => window.removeEventListener("online", cb);
+  },
+};
+
 export interface DeepgramStreamOptions {
   /** Returns a fresh short-lived key; called for every (re)connect. */
   getKey: () => Promise<string>;
@@ -48,6 +68,14 @@ export interface DeepgramStreamOptions {
   backoffMs?: (attempt: number) => number;
   /** Longest stop() waits for Deepgram's last results before closing anyway. */
   closeTimeoutMs?: number;
+  /** Defaults to the browser's navigator.onLine and "online" event. */
+  network?: NetworkMonitor;
+  /**
+   * An open socket that has been sent audio but has answered nothing for this long is treated
+   * as dead and replaced. Deepgram answers several times a second while it gets audio. 0 turns
+   * the check off.
+   */
+  stallTimeoutMs?: number;
 }
 
 const OPEN = 1;
@@ -63,11 +91,29 @@ export class DeepgramStream {
   private stopping: Promise<void> | null = null;
   private keepAliveTimer: ReturnType<typeof setInterval> | null = null;
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+  private stallTimer: ReturnType<typeof setInterval> | null = null;
+  /** Audio sent since Deepgram last answered; sent again if the socket turns out to be dead. */
+  private unanswered: ArrayBuffer[] = [];
+  private unansweredBytes = 0;
+  private lastAnswerAt = 0;
+  private unsubscribeOnline: (() => void) | null = null;
+  private waitingForNetwork = false;
 
   constructor(private readonly opts: DeepgramStreamOptions) {}
 
+  private get network(): NetworkMonitor {
+    return this.opts.network ?? browserNetwork;
+  }
+
+  private get maxBuffer(): number {
+    return this.opts.maxBufferBytes ?? 4_000_000;
+  }
+
   start(): Promise<void> {
     this.stopped = false;
+    this.unsubscribeOnline?.();
+    // Back online during a backoff wait (or while waiting for the network): reconnect now.
+    this.unsubscribeOnline = this.network.onOnline(() => this.reconnectNow());
     return this.connect();
   }
 
@@ -76,12 +122,21 @@ export class DeepgramStream {
     if (this.stopped) return;
     if (this.ws && this.ws.readyState === OPEN) {
       this.ws.send(chunk);
+      if (this.unanswered.length === 0) this.lastAnswerAt = Date.now();
+      this.unanswered.push(chunk);
+      this.unansweredBytes += chunk.byteLength;
+      while (this.unansweredBytes > this.maxBuffer && this.unanswered.length > 1) {
+        this.unansweredBytes -= this.unanswered.shift()!.byteLength;
+      }
       return;
     }
+    this.bufferChunk(chunk);
+  }
+
+  private bufferChunk(chunk: ArrayBuffer): void {
     this.buffer.push(chunk);
     this.bufferedBytes += chunk.byteLength;
-    const max = this.opts.maxBufferBytes ?? 4_000_000;
-    while (this.bufferedBytes > max && this.buffer.length > 1) {
+    while (this.bufferedBytes > this.maxBuffer && this.buffer.length > 1) {
       this.bufferedBytes -= this.buffer.shift()!.byteLength;
     }
   }
@@ -95,10 +150,15 @@ export class DeepgramStream {
     if (this.stopping) return this.stopping;
     this.stopped = true;
     this.clearTimers();
+    this.unsubscribeOnline?.();
+    this.unsubscribeOnline = null;
+    this.waitingForNetwork = false;
     const ws = this.ws;
     this.ws = null;
     this.buffer = [];
     this.bufferedBytes = 0;
+    this.unanswered = [];
+    this.unansweredBytes = 0;
 
     const close = () => {
       try {
@@ -172,13 +232,21 @@ export class DeepgramStream {
       this.everOpened = true;
       this.opts.onStateChange("open");
       // Send what was said while disconnected, oldest first.
-      for (const chunk of this.buffer) ws.send(chunk);
+      const pending = this.buffer;
       this.buffer = [];
       this.bufferedBytes = 0;
+      this.unanswered = [];
+      this.unansweredBytes = 0;
+      for (const chunk of pending) this.send(chunk);
       this.startKeepAlive(ws);
     };
 
     ws.onmessage = (ev) => {
+      if (this.ws === ws) {
+        this.unanswered = [];
+        this.unansweredBytes = 0;
+        this.lastAnswerAt = Date.now();
+      }
       if (typeof ev.data !== "string") return;
       try {
         const data = JSON.parse(ev.data);
@@ -205,13 +273,57 @@ export class DeepgramStream {
       if (this.ws !== ws) return;
       this.ws = null;
       this.clearTimers();
+      this.unanswered = [];
+      this.unansweredBytes = 0;
       if (this.stopped) return;
       this.scheduleReconnect();
     };
   }
 
+  /** The network is back: skip the rest of the backoff wait and reconnect right away. */
+  private reconnectNow(): void {
+    if (this.stopped || this.ws) return;
+    const wasWaiting = this.waitingForNetwork || this.reconnectTimer !== null;
+    if (!wasWaiting) return;
+    this.waitingForNetwork = false;
+    if (this.reconnectTimer) clearTimeout(this.reconnectTimer);
+    this.reconnectTimer = null;
+    // A fresh network deserves a fresh set of attempts.
+    if (this.everOpened) this.attempts = 0;
+    void this.connect();
+  }
+
+  /** The socket looks open but has stopped answering: drop it and resend what it swallowed. */
+  private replaceStalledSocket(ws: WebSocketLike): void {
+    if (this.ws !== ws || this.stopped) return;
+    console.warn("[Deepgram] No answer for a while; reconnecting.");
+    this.ws = null;
+    this.clearTimers();
+    ws.onopen = ws.onmessage = ws.onclose = ws.onerror = null;
+    try {
+      ws.close(4000, "stalled");
+    } catch {
+      /* already closed */
+    }
+    const swallowed = this.unanswered;
+    const later = this.buffer;
+    this.unanswered = [];
+    this.unansweredBytes = 0;
+    this.buffer = [];
+    this.bufferedBytes = 0;
+    for (const chunk of [...swallowed, ...later]) this.bufferChunk(chunk);
+    this.scheduleReconnect();
+  }
+
   private scheduleReconnect(): void {
     if (this.stopped) return;
+    if (!this.network.isOnline()) {
+      // Nothing can connect while offline; wait for the "online" event instead of
+      // spending reconnect attempts. Audio keeps buffering meanwhile.
+      this.waitingForNetwork = true;
+      this.opts.onStateChange("reconnecting");
+      return;
+    }
     this.attempts++;
     // A connection that never opened is most likely a bad key or blocked network: fail fast.
     const max = this.everOpened ? this.opts.maxReconnectAttempts ?? 6 : 2;
@@ -237,12 +349,22 @@ export class DeepgramStream {
     this.keepAliveTimer = setInterval(() => {
       if (ws.readyState === OPEN) ws.send(JSON.stringify({ type: "KeepAlive" }));
     }, this.opts.keepAliveMs ?? 8000);
+
+    const stallMs = this.opts.stallTimeoutMs ?? 20000;
+    if (stallMs > 0) {
+      this.lastAnswerAt = Date.now();
+      this.stallTimer = setInterval(() => {
+        if (this.unanswered.length > 0 && Date.now() - this.lastAnswerAt >= stallMs) this.replaceStalledSocket(ws);
+      }, Math.min(1000, stallMs));
+    }
   }
 
   private clearTimers(): void {
     if (this.keepAliveTimer) clearInterval(this.keepAliveTimer);
     if (this.reconnectTimer) clearTimeout(this.reconnectTimer);
+    if (this.stallTimer) clearInterval(this.stallTimer);
     this.keepAliveTimer = null;
     this.reconnectTimer = null;
+    this.stallTimer = null;
   }
 }

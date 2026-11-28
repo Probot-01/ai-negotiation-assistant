@@ -171,12 +171,29 @@ describe("POST /api/analyze: batching and throttling", () => {
     llm.generateJson.mockRejectedValueOnce(new Error("overloaded"));
 
     const failed = await start(id, [{ speaker: "them", text: "important number 42" }]);
-    expect(failed.status).toBe(500);
+    // The screen shows "Claude is overloaded" from the reason.
+    expect(failed.status).toBe(503);
+    expect(failed.body.reason).toBe("overloaded");
 
     vi.advanceTimersByTime(MIN_INTERVAL_MS);
     const retried = await send(id, []);
     expect(retried.body.analyzed).toBe(true);
     expect(promptOf(1)).toContain("THEM: important number 42");
+  });
+
+  it("says why Claude failed, so the screen can name the problem", async () => {
+    const cases: [unknown, number, string][] = [
+      [Object.assign(new Error("invalid x-api-key"), { status: 401 }), 500, "auth"],
+      [Object.assign(new Error("rate limited"), { status: 429 }), 429, "rate_limited"],
+      [new Error("ANTHROPIC_API_KEY is not set. Add it to .env.local."), 500, "no_key"],
+      [new Error("something odd"), 500, "failed"],
+    ];
+    for (const [error, status, reason] of cases) {
+      llm.generateJson.mockRejectedValueOnce(error);
+      const res = await start(newMeetingId(), [{ speaker: "them", text: "hello" }]);
+      expect(res.status).toBe(status);
+      expect(res.body.reason).toBe(reason);
+    }
   });
 
   it("keeps sessions separate per meeting", async () => {

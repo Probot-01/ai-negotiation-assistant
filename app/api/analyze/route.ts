@@ -14,6 +14,7 @@ import { checkTripwire, parseWalkAwayLimit, type WalkAwayLimit } from "@/lib/age
 import type { StrategyBrief } from "@/types/strategy";
 import type { ResearchSummary } from "@/types/research";
 import type { MeetingSetup } from "@/types/meeting";
+import { classifyClaudeError, statusForClaudeFailure } from "@/lib/live/serviceStatus";
 
 export const runtime = "nodejs";
 export const maxDuration = 60;
@@ -221,7 +222,8 @@ function scheduleAnalysis(meetingId: string, state: LiveSession) {
       state.failedAnalyses = capReached ? 0 : state.failedAnalyses + 1;
       if (!capReached && state.failedAnalyses <= STREAM_RETRY_LIMIT) scheduleAnalysis(meetingId, state);
       const message = capReached ? error.message : "Live analysis failed; retrying shortly.";
-      publish(meetingId, { type: "analysis-error", payload: { message, capReached } });
+      const reason = capReached ? undefined : classifyClaudeError(error);
+      publish(meetingId, { type: "analysis-error", payload: { message, capReached, ...(reason ? { reason } : {}) } });
     }
   }, wait);
 }
@@ -361,6 +363,7 @@ export async function POST(req: NextRequest) {
     if (error instanceof UsageCapError) {
       return json({ error: error.message, capReached: true }, 402);
     }
-    return json({ error: "Live monitor agent failed", message: String(error) }, 500);
+    const reason = classifyClaudeError(error);
+    return json({ error: "Live monitor agent failed", reason, message: String(error) }, statusForClaudeFailure(reason));
   }
 }

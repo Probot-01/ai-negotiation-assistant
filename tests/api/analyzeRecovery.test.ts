@@ -108,6 +108,7 @@ describe("analyze: failed streamed analysis", () => {
     expect(first.body.pending).toBe(false);
     await vi.advanceTimersByTimeAsync(0);
     expect(events.map(e => e.type)).toEqual(["analysis-error"]);
+    expect(events[0].payload).toMatchObject({ capReached: false, reason: "failed" });
 
     const check = await post({ meetingId: id, segments: [] });
     expect(check.body).toMatchObject({ streaming: true, pending: true });

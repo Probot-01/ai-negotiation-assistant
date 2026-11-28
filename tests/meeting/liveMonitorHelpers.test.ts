@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { segmentsNotInResume, tipsByTier, toOutgoing } from "@/app/meeting/liveMonitorHelpers";
+import { appendFinal, segmentsNotInResume, tipsByTier, toOutgoing, withInterimAsFinal } from "@/app/meeting/liveMonitorHelpers";
 import type { LiveInsight } from "@/types/insight";
 
 const seg = (text: string) => ({ speaker: "them" as const, text });
@@ -53,5 +53,23 @@ describe("tipsByTier", () => {
     expect(interrupt.map(t => t.id)).toEqual(["a"]);
     expect(pause.map(t => t.id)).toEqual(["b"]);
     expect(query.map(t => t.id)).toEqual(["c"]);
+  });
+});
+
+describe("appendFinal and withInterimAsFinal (saving on reload)", () => {
+  const id = () => "id";
+  it("joins a line from the same voice and starts a new one for another", () => {
+    let t = appendFinal([], "Hello", 0, 0, id);
+    t = appendFinal(t, " there ", 0, 0, id);
+    t = appendFinal(t, "Hi", 1, 1, id);
+    t = appendFinal(t, "   ", 1, 1, id);
+    expect(t.map(s => s.text)).toEqual(["Hello there", "Hi"]);
+  });
+
+  it("keeps words still being spoken as final lines and queues them for the coach", () => {
+    const start = appendFinal([], "We can do", 1, 1, id);
+    const { transcript, added } = withInterimAsFinal(start, { 1: { text: "ninety six", voice: 1 }, 0: { text: " ", voice: 0 } }, id);
+    expect(transcript.map(s => s.text)).toEqual(["We can do ninety six"]);
+    expect(added).toEqual([{ speakerId: 1, voice: 1, text: "ninety six" }]);
   });
 });
