@@ -6,7 +6,7 @@ import { deleteMeetingUsage } from "@/lib/observability/usage";
 import { markMeetingDeleted } from "@/lib/privacy/tombstones";
 
 /** Every folder under data/ that holds one <meetingId>.json per meeting. */
-export const MEETING_DATA_SUBDIRS = ["graphs", "outcomes", "consent", "feedback", "activity", "usage", "followups", "recaps"] as const;
+export const MEETING_DATA_SUBDIRS = ["graphs", "outcomes", "consent", "feedback", "activity", "usage", "followups", "recaps", "intel"] as const;
 
 const CHROMA_ATTEMPTS = 3;
 const CHROMA_RETRY_DELAY_MS = 500;

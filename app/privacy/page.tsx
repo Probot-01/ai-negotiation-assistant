@@ -61,7 +61,7 @@ export default function PrivacyPage() {
           <li>
             <strong>On this server:</strong> a search index per meeting (research, uploaded documents, the recap transcript and any
             outcome you save), a knowledge graph of people and companies, the outcome record if you submit one, the consent log,
-            your thumbs up or down on coaching tips, its recap and the follow-ups from it, and the meeting&apos;s AI token and cost totals.
+            your thumbs up or down on coaching tips, its recap and the follow-ups from it, its deep reads (negotiation intelligence, which later meetings with the same company draw on), and the meeting&apos;s AI token and cost totals.
             The live session is held in memory and dropped after three idle hours.
           </li>
           <li>
@@ -82,7 +82,7 @@ export default function PrivacyPage() {
         ) : (
           <p>
             A meeting is deleted from this server automatically once it has had no activity for {retentionDays} days. That covers
-            its search index, knowledge graph, outcome record, consent log, tip feedback, saved recap, follow-ups and cost totals. The check runs every six hours.
+            its search index, knowledge graph, outcome record, consent log, tip feedback, saved recap, follow-ups, deep reads and cost totals. The check runs every six hours.
           </p>
         )}
         <p>Data kept in your browser is not affected by this limit; clear it below or by starting a new meeting.</p>
@@ -99,7 +99,7 @@ export default function PrivacyPage() {
       <Section title="Delete your data">
         <p>
           Deleting a meeting permanently removes its search index, knowledge graph, outcome record, consent log, tip feedback, saved recap, follow-ups,
-          cost totals and live session from the server, then clears it from this browser. If the search database can&apos;t be reached, nothing is
+          deep reads, cost totals and live session from the server, then clears it from this browser. If the search database can&apos;t be reached, nothing is
           deleted and you&apos;re told to try again, so a meeting is never only partly removed. You can also do this from the recap
           page after a meeting.
         </p>

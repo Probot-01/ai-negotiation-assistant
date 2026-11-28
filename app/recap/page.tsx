@@ -8,6 +8,8 @@ import { ErrorBoundary } from "@/components/ErrorBoundary";
 import { DeleteMeetingDataButton } from "@/components/privacy/DeleteMeetingDataButton";
 import { CoachingScoreCard } from "./CoachingScoreCard";
 import { FinalTerms } from "./FinalTerms";
+import { RecapIntel } from "./RecapIntel";
+import { SkillReview } from "./SkillReview";
 import { buildActionItemsIcs, type DatedItem } from "@/lib/recap/ics";
 import Link from "next/link";
 import type { FollowUp } from "@/types/followup";
@@ -326,11 +328,21 @@ ${recap.nextSteps.map(s => `- ${s}`).join("\n")}
           </ErrorBoundary>
         )}
 
+        {recap.skillReview && recap.skillReview.length > 0 && (
+          <ErrorBoundary fallbackMessage="Failed to load the skill review.">
+            <SkillReview items={recap.skillReview} />
+          </ErrorBoundary>
+        )}
+
         {dealOutcome && (
           <ErrorBoundary fallbackMessage="Failed to load the final terms.">
             <FinalTerms deal={dealOutcome} />
           </ErrorBoundary>
         )}
+
+        <ErrorBoundary fallbackMessage="Failed to load the negotiation intelligence.">
+          <RecapIntel />
+        </ErrorBoundary>
         
         {/* Grid: Commitments, Action Items, Key Moments */}
         <div className="grid grid-cols-1 md:grid-cols-2 gap-8">

@@ -11,6 +11,7 @@ import { useRecordingConsent } from "@/components/consent/useRecordingConsent";
 import type { Concession, DealTerm, LiveResume, PersonRead, WalkAwayStatus } from "@/types/agents";
 import { WalkAwayAlert } from "./WalkAwayAlert";
 import { DealSheet } from "./DealSheet";
+import { DeepRead } from "./DeepRead";
 import { TalkTimeCoach } from "./TalkTimeCoach";
 import { InsightFeedback, sendInsightFeedback, type Vote } from "./InsightFeedback";
 import { CoachOverlay } from "./CoachOverlay";
@@ -28,7 +29,10 @@ import {
   type SpeakerNames as SpeakerNameMap,
   type SpeakerProfile,
 } from "@/lib/context/speakers";
-import { segmentsNotInResume, tipsByTier, toOutgoing, type QueuedSegment } from "./liveMonitorHelpers";
+import { appendFinal, segmentsNotInResume, tipsByTier, toOutgoing, withInterimAsFinal, type QueuedSegment } from "./liveMonitorHelpers";
+import { ServiceBanner } from "./ServiceBanner";
+import { MeetingCost } from "./MeetingCost";
+import { isClaudeFailure, serviceIssues, type ClaudeFailure } from "@/lib/live/serviceStatus";
 
 type SpeakerMapping = "me" | "them"; // 'me' == 'us' in API
 type InsightWithFade = LiveInsight & { faded?: boolean };
@@ -38,6 +42,9 @@ const MAX_HOLD_FOR_PAUSE_MS = 15000;
 
 /** How often queued transcript is sent to /api/analyze. The server decides when to run the LLM. */
 const ANALYZE_FLUSH_INTERVAL_MS = 4000;
+
+/** How often the server is checked while it isn't answering, so the banner clears when it's back. */
+const HEALTH_RETRY_MS = 5000;
 
 export function LiveMonitorPanel() {
   const { meetingId, setup, research, strategy, setRecapData } = useMeeting();
@@ -91,6 +98,31 @@ export function LiveMonitorPanel() {
   const captureModeRef = useRef<CaptureMode | null>(null);
   captureModeRef.current = captureMode;
 
+  // What's down right now, for the service banner.
+  const [online, setOnline] = useState(true);
+  const [serverUnreachable, setServerUnreachable] = useState(false);
+  const [transcriptionError, setTranscriptionError] = useState<string | null>(null);
+  const [coachFailures, setCoachFailures] = useState(0);
+  const [coachReason, setCoachReason] = useState<ClaudeFailure | null>(null);
+  // The page was reloaded (or came back from the back/forward cache) while listening.
+  const [stoppedByReload, setStoppedByReload] = useState(false);
+  // Set while the page is going away, so the saved snapshot still says listening was on.
+  const unloadingRef = useRef(false);
+  // Seconds of audio times channels sent to Deepgram, for the meeting's cost.
+  const audioSecondsRef = useRef(0);
+  const [audioChannelSeconds, setAudioChannelSeconds] = useState(0);
+  // Bumped on every finished analysis, so the cost refreshes soon after Claude was called.
+  const [analysisCount, setAnalysisCount] = useState(0);
+
+  const coachWorked = () => {
+    setCoachFailures(0);
+    setCoachReason(null);
+  };
+  const coachFailed = (reason: ClaudeFailure) => {
+    setCoachFailures(n => n + 1);
+    setCoachReason(reason);
+  };
+
   // Live analysis queue. Every final segment is queued and sent in batches; nothing is dropped.
   const speaker0IsRef = useRef<SpeakerMapping>(speaker0Is);
   const speakerNamesRef = useRef<SpeakerNameMap>(speakerNames);
@@ -136,14 +168,107 @@ export function LiveMonitorPanel() {
       setConcessions(snap.concessions);
       setPeople(snap.people);
       isFirstCallRef.current = false;
+      // Lines said just before the reload that never reached the coach go out now.
+      if (snap.queued?.length) {
+        outgoingRef.current.push(...snap.queued);
+        setTimeout(() => void flushRef.current(), 0);
+      }
+      if (snap.wasListening) setStoppedByReload(true);
+    }
+    if (snap?.audioChannelSeconds) {
+      audioSecondsRef.current = snap.audioChannelSeconds;
+      setAudioChannelSeconds(snap.audioChannelSeconds);
     }
     setRestored(true);
   }, [meetingId]);
 
+  // The latest screen state, for saving from event handlers (pagehide, after a flush).
+  const snapshotRef = useRef({ speaker0Is, speakerNames, transcript, insights, commitments, dealSheet, walkAway, concessions, people, isListening });
+  snapshotRef.current = { speaker0Is, speakerNames, transcript, insights, commitments, dealSheet, walkAway, concessions, people, isListening };
+
+  /** Saves the screen now. `goingAway` also keeps words not final yet and tips still held. */
+  const persistSnapshot = (goingAway = false) => {
+    if (!meetingId || !restored) return;
+    const { isListening: listening, ...state } = snapshotRef.current;
+    let transcriptToSave = state.transcript;
+    let insightsToSave = state.insights;
+    const queued: QueuedSegment[] = [...outgoingRef.current];
+    if (goingAway) {
+      const merged = withInterimAsFinal(transcriptToSave, interimRef.current);
+      transcriptToSave = merged.transcript;
+      queued.push(...merged.added);
+      insightsToSave = [...heldInsightsRef.current, ...insightsToSave].slice(0, 10);
+    }
+    saveLiveSnapshot(meetingId, {
+      ...state,
+      transcript: transcriptToSave,
+      insights: insightsToSave,
+      wasListening: listening || unloadingRef.current,
+      queued,
+      audioChannelSeconds: audioSecondsRef.current,
+    });
+  };
+  const persistRef = useRef(persistSnapshot);
+  persistRef.current = persistSnapshot;
+
   useEffect(() => {
     if (!meetingId || !restored) return;
-    saveLiveSnapshot(meetingId, { speaker0Is, speakerNames, transcript, insights, commitments, dealSheet, walkAway, concessions, people });
-  }, [meetingId, restored, speaker0Is, speakerNames, transcript, insights, commitments, dealSheet, walkAway, concessions, people]);
+    persistRef.current();
+  }, [meetingId, restored, speaker0Is, speakerNames, transcript, insights, commitments, dealSheet, walkAway, concessions, people, isListening, audioChannelSeconds]);
+
+  // Count the audio streamed to Deepgram (billed per minute and per channel).
+  useEffect(() => {
+    if (audioStatus !== 'active' && audioStatus !== 'reconnecting') return;
+    let ticks = 0;
+    const timer = setInterval(() => {
+      audioSecondsRef.current += captureModeRef.current === 'two-channel' ? 2 : 1;
+      if (++ticks % 5 === 0) setAudioChannelSeconds(audioSecondsRef.current);
+    }, 1000);
+    return () => {
+      clearInterval(timer);
+      setAudioChannelSeconds(audioSecondsRef.current);
+    };
+  }, [audioStatus]);
+
+  // Network state for the banner. Deepgram reconnects by itself when the network is back.
+  useEffect(() => {
+    const update = () => setOnline(navigator.onLine !== false);
+    update();
+    window.addEventListener('online', update);
+    window.addEventListener('offline', update);
+    return () => {
+      window.removeEventListener('online', update);
+      window.removeEventListener('offline', update);
+    };
+  }, []);
+
+  // While the server isn't answering, check it every few seconds so the banner clears by itself.
+  useEffect(() => {
+    if (!serverUnreachable || !online) return;
+    const timer = setInterval(async () => {
+      try {
+        const res = await fetch('/api/health', { cache: 'no-store' });
+        if (res.ok) {
+          setServerUnreachable(false);
+          void flushRef.current();
+        }
+      } catch {
+        /* still down */
+      }
+    }, HEALTH_RETRY_MS);
+    return () => clearInterval(timer);
+  }, [serverUnreachable, online]);
+
+  // Closing or reloading the tab mid-meeting stops listening: ask first.
+  useEffect(() => {
+    if (!isListening) return;
+    const warn = (e: BeforeUnloadEvent) => {
+      e.preventDefault();
+      e.returnValue = '';
+    };
+    window.addEventListener('beforeunload', warn);
+    return () => window.removeEventListener('beforeunload', warn);
+  }, [isListening]);
 
   const toSpeaker = (speakerId: number): "us" | "them" => sideOf(speakerId, speaker0Is);
 
@@ -282,6 +407,8 @@ export function LiveMonitorPanel() {
     es.addEventListener("analysis", (e) => {
       try {
         applyAnalysisRef.current(JSON.parse((e as MessageEvent<string>).data));
+        coachWorked();
+        setAnalysisCount(n => n + 1);
       } catch (err) {
         console.error("[Analyze stream] Bad event:", err);
       }
@@ -290,6 +417,7 @@ export function LiveMonitorPanel() {
       try {
         const data = JSON.parse((e as MessageEvent<string>).data);
         if (data.capReached) setCaptureNotice(data.message);
+        else coachFailed(isClaudeFailure(data.reason) ? data.reason : "failed");
       } catch {
         /* ignore */
       }
@@ -348,6 +476,7 @@ export function LiveMonitorPanel() {
         })
       });
 
+      if (r.status !== 502 && r.status !== 503 && r.status !== 504) setServerUnreachable(false);
       if (r.status === 409) {
         // Server lost the session (restart). Segments were not stored: requeue and resend with the plan.
         outgoingRef.current.unshift(...queued);
@@ -368,22 +497,38 @@ export function LiveMonitorPanel() {
           serverHasPendingRef.current = false;
           return;
         }
-        console.error('[Analyze] Error:', r.status, await r.text().catch(() => ''));
+        const data = await r.json().catch(() => ({}));
+        if (isClaudeFailure(data.reason)) {
+          setServerUnreachable(false);
+          coachFailed(data.reason);
+        } else if (r.status === 502 || r.status === 503 || r.status === 504) {
+          // A proxy answering for a server that's down or restarting.
+          setServerUnreachable(true);
+        } else {
+          coachFailed("failed");
+        }
+        console.error('[Analyze] Error:', r.status, data.error ?? '');
         return;
       }
       const data = await r.json();
       serverHasPendingRef.current = Boolean(data.pending);
       serverHasStrategyRef.current = Boolean(data.hasStrategy);
+      if (data.analyzed) setAnalysisCount(n => n + 1);
+      // Analysed, or nothing left waiting on the server: no failure is outstanding.
+      if (data.analyzed || !data.pending) coachWorked();
       applyAnalysis(data);
     } catch (err) {
       // Network failure: we don't know if the server got them, so requeue rather than lose them.
       outgoingRef.current.unshift(...queued);
       mappingDirtyRef.current = mappingDirtyRef.current || mappingChanged;
+      if (navigator.onLine !== false) setServerUnreachable(true);
       console.error('[Analyze] Error:', err);
     } finally {
       analyzeInFlightRef.current = false;
       inFlightRef.current = null;
       settle();
+      // The queue changed: save it, so a reload neither loses nor resends these lines.
+      persistRef.current();
     }
   };
 
@@ -409,14 +554,23 @@ export function LiveMonitorPanel() {
       if (capture) stoppingRef.current = capture.stop();
     };
     const onPageHide = () => {
+      // Save first, with words still being spoken, and remember that listening was on.
+      unloadingRef.current = isListeningRef.current;
+      persistRef.current(true);
       stopCapture();
       // The page may come back from the back/forward cache: show capture as stopped.
       setIsListening(false);
       setAudioStatus('stopped');
     };
+    const onPageShow = (e: PageTransitionEvent) => {
+      if (e.persisted && unloadingRef.current) setStoppedByReload(true);
+      unloadingRef.current = false;
+    };
     window.addEventListener('pagehide', onPageHide);
+    window.addEventListener('pageshow', onPageShow);
     return () => {
       window.removeEventListener('pagehide', onPageHide);
+      window.removeEventListener('pageshow', onPageShow);
       stopCapture();
       if (flushTimerRef.current) clearInterval(flushTimerRef.current);
       flushTimerRef.current = null;
@@ -429,22 +583,7 @@ export function LiveMonitorPanel() {
   const addFinalText = (text: string, speakerNum: number, voice: number) => {
     const trimmed = text.trim();
     if (!trimmed) return;
-    setTranscript(prev => {
-      const last = prev[prev.length - 1];
-      if (last && last.speakerId === speakerNum && (last.voice ?? last.speakerId) === voice) {
-        return [
-          ...prev.slice(0, -1),
-          { ...last, text: last.text + ' ' + trimmed }
-        ];
-      }
-      return [...prev, {
-        id: Math.random().toString(36).substring(7),
-        speakerId: speakerNum,
-        voice,
-        text: trimmed,
-        isFinal: true
-      }];
-    });
+    setTranscript(prev => appendFinal(prev, trimmed, speakerNum, voice));
 
     // Queue for the live coach; the flush timer sends everything queued in one batch.
     outgoingRef.current.push({ speakerId: speakerNum, voice, text: trimmed });
@@ -477,6 +616,8 @@ export function LiveMonitorPanel() {
       stoppingRef.current = null
 
       setCaptureNotice(null)
+      setTranscriptionError(null)
+      setStoppedByReload(false)
       setInterim({})
       interimRef.current = {}
       const capture = new AudioCapture()
@@ -499,7 +640,8 @@ export function LiveMonitorPanel() {
         },
 
         onTranscript: (text, speakerNum, isFinal, voice) => {
-          if (!isFinal) {
+          // An empty interim result (Deepgram answering silence) clears the line like a final one.
+          if (!isFinal && text.trim()) {
             interimRef.current = { ...interimRef.current, [speakerNum]: { text, voice } }
             setInterim(prev => ({ ...prev, [speakerNum]: text }))
             return
@@ -519,7 +661,8 @@ export function LiveMonitorPanel() {
         },
 
         onError: (error) => {
-          setCaptureNotice(error)
+          // Shown in the service banner, which says to press Start Listening to try again.
+          setTranscriptionError(error)
           setIsListening(false)
         },
 
@@ -653,10 +796,24 @@ export function LiveMonitorPanel() {
 
   // Commitments go to the Commitment Log quietly; the banner is for things to act on now.
   const { interrupt: interruptInsights, pause: pauseInsights, query: queryInsights } = tipsByTier(insights);
+  const issues = serviceIssues({
+    online,
+    serverUnreachable,
+    audioStatus,
+    transcriptionError,
+    coachFailures,
+    coachReason,
+    stoppedByReload,
+  });
 
   return (
     <div className="flex flex-col h-full overflow-hidden">
       {consentDialog}
+      <ServiceBanner
+        issues={issues}
+        onResume={startListening}
+        resumeDisabled={starting || audioStatus === 'requesting'}
+      />
       <WalkAwayAlert status={walkAway} condition={setup?.walkAwayCondition ?? ""} />
 
       {/* Top Banner for Interrupt Tier */}
@@ -781,6 +938,7 @@ export function LiveMonitorPanel() {
             )}
             {audioStatus === 'reconnecting' && <span className="text-amber-500 font-bold">Reconnecting to transcription. Audio is being kept and will catch up.</span>}
             {(audioStatus === 'idle' || audioStatus === 'stopped') && <span>{!consentGranted ? "You'll confirm consent when you start" : "Microphone off"}</span>}
+            <MeetingCost meetingId={meetingId} audioChannelSeconds={audioChannelSeconds} refreshKey={analysisCount} />
           </div>
         </div>
 
@@ -832,6 +990,8 @@ export function LiveMonitorPanel() {
               </div>
             )}
           </div>
+
+          <DeepRead transcript={transcript.map(transcriptLine).join("\n")} isListening={isListening} dealSheet={dealSheet} concessions={concessions} people={peopleForRecap()} />
 
           <DealSheet terms={dealSheet} concessions={concessions} nameOfVoice={nameOfVoice} />
 
