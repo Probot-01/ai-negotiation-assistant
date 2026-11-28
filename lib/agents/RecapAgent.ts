@@ -1,5 +1,6 @@
 import { SMART_MODEL, generateJson } from "@/lib/llm";
-import { MeetingRecapSchema, type CoachingDimension, type CoachingScore, type MeetingRecap } from "@/types/recap";
+import { MeetingRecapSchema, SKILL_VERDICTS, type CoachingDimension, type CoachingScore, type MeetingRecap, type SkillReviewItem } from "@/types/recap";
+import { DEBRIEF_PLAYBOOK, TECHNIQUE_IDS, isTechniqueId } from "@/lib/prompts/playbook";
 import { computeTalkStats, type SpokenLine } from "@/lib/agents/talkStats";
 import type { MeetingSetup } from "@/types/meeting";
 import type { StrategyBrief } from "@/types/strategy";
@@ -59,9 +60,24 @@ const RECAP_SCHEMA = {
         required: ["dimension", "score", "evidence"],
         additionalProperties: false
       }
+    },
+    skillReview: {
+      type: "array",
+      description: "3-6 playbook skills our side used well, missed or misused, most instructive first.",
+      items: {
+        type: "object",
+        properties: {
+          technique: { type: "string", enum: [...TECHNIQUE_IDS] },
+          verdict: { type: "string", enum: [...SKILL_VERDICTS] },
+          moment: { type: "string", description: "What happened, quoting the transcript." },
+          betterLine: { type: "string", description: "The exact words to use next time in a similar moment (or to keep using, if used well)." }
+        },
+        required: ["technique", "verdict", "moment", "betterLine"],
+        additionalProperties: false
+      }
     }
   },
-  required: ["outcome", "commitmentsUs", "commitmentsThem", "actionItems", "keyMoments", "whatWorked", "whatToImprove", "nextSteps", "followUpEmail", "coaching"],
+  required: ["outcome", "commitmentsUs", "commitmentsThem", "actionItems", "keyMoments", "whatWorked", "whatToImprove", "nextSteps", "followUpEmail", "coaching", "skillReview"],
   additionalProperties: false
 };
 
@@ -77,11 +93,15 @@ coaching scores our side's negotiating, each dimension 1-5 with one sentence of 
 - walkAway: did we hold our walk-away point? Score 5 if it was never tested.
 Be honest; a 3 is an ordinary performance.
 
+skillReview picks the 3-6 most instructive moments for our side's negotiating skill, judged with the playbook below: a move we used well ("used_well"), a moment that called for a move we didn't make ("missed"), or a move that went wrong ("backfired"). Each names the playbook technique, quotes the moment, and gives the exact better line. When the brief had a plan (accusation audit, trades, packages, objection responses), check whether we used it. whatToImprove and nextSteps should draw on the same skills.
+
 When a final deal sheet and concession log are given (tracked live during the meeting), treat them as the record of where each term ended: outcome must state the final position on each key term and which are agreed versus still open, and the trading score must reflect the logged concessions, especially ones we gave with nothing in return. Check them against the transcript and trust the transcript where they disagree.
 
 When people on their side are listed, outcome must say where each of them stands, and the follow-up email and next steps must be aimed at the decision maker and answer any open objection from a blocker. Use only the people listed; do not invent roles.
 
-Field guidance: outcome is a one-paragraph summary of where the deal stands; keyMoments has 3-7 pivotal moments; nextSteps has 1-8 strategic recommendations; actionItems has at most 20 concrete tasks with owners; followUpEmail is a complete, ready-to-send plain-text email.`;
+Field guidance: outcome is a one-paragraph summary of where the deal stands; keyMoments has 3-7 pivotal moments; nextSteps has 1-8 strategic recommendations; actionItems has at most 20 concrete tasks with owners; followUpEmail is a complete, ready-to-send plain-text email.
+
+${DEBRIEF_PLAYBOOK}`;
 
 export class RecapAgent {
   async run(
@@ -197,5 +217,21 @@ export function normalizeRecap(raw: Partial<MeetingRecap>): MeetingRecap {
     whatToImprove: asString(raw.whatToImprove),
     nextSteps: asArray<string>(raw.nextSteps),
     followUpEmail: asString(raw.followUpEmail),
+    ...(raw.skillReview !== undefined ? { skillReview: normalizeSkillReview(raw.skillReview) } : {}),
   };
+}
+
+/** Keeps well-formed skill review entries with a known technique and verdict, at most 6. */
+export function normalizeSkillReview(raw: unknown): SkillReviewItem[] {
+  return asArray<Record<string, unknown>>(raw)
+    .filter((x) => x && typeof x === "object")
+    .map((x) => ({
+      technique: x.technique,
+      verdict: x.verdict,
+      moment: asString(x.moment).trim(),
+      betterLine: asString(x.betterLine).trim(),
+    }))
+    .filter((x): x is SkillReviewItem =>
+      isTechniqueId(x.technique) && (SKILL_VERDICTS as readonly unknown[]).includes(x.verdict) && x.moment.length > 0)
+    .slice(0, 6);
 }

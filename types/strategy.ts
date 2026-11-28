@@ -9,6 +9,40 @@
  */
 
 import { z } from "zod";
+import { DEAL_TYPES, INFLUENCE_PRINCIPLES, type DealType, type InfluencePrinciple } from "@/lib/prompts/playbook";
+
+// ─── Negotiation plan (from the playbook in lib/prompts/playbook.ts) ─────────
+
+export interface NegotiationPlan {
+  /** Shell's situational matrix: how much the stakes and the relationship matter. */
+  dealType: DealType;
+  /** How to play this deal type, in two or three sentences. */
+  styleAdvice: string;
+  /** What we will actually do if there is no deal. */
+  ourBatna: string;
+  /** Best estimate of their alternative, with how sure we are. */
+  theirBatna: string;
+  /** Where a deal is possible, between both walk-away points, or a plain warning that there may be none. */
+  zopa: string;
+  /** Interests behind the positions, ours and theirs. */
+  interests: { ours: string[]; theirs: string[] };
+  /** Standards both sides could accept: benchmarks, market rates, precedent. */
+  objectiveCriteria: string[];
+  /** Value-creating trades: give something cheap for us that they value, get something we value. */
+  tradeOffs: { give: string; get: string; why: string }[];
+  /** The opening offer or anchor, with its rationale. */
+  openingOffer: string;
+  /** Planned concessions in shrinking steps, each with what to ask in return. */
+  concessionPlan: string[];
+  /** Two or three packages that are equally good for us (multiple equivalent simultaneous offers). */
+  packages: string[];
+  /** Lines to open with that name their likely negative feelings first. */
+  accusationAudit: string[];
+  /** Likely objections or "no"s, each with a prepared response. */
+  objections: { objection: string; response: string }[];
+  /** Persuasion moves that honestly fit this deal. */
+  persuasion: { principle: InfluencePrinciple; move: string }[];
+}
 
 // ─── TypeScript Interface ─────────────────────────────────────────────────────
 
@@ -67,9 +101,35 @@ export interface StrategyBrief {
    * we scoped last month — deployment timeline is comparable."
    */
   batnaReminder: string;
+
+  /**
+   * The playbook-based plan: BATNA/ZOPA, interests, trades, packages, accusation audit,
+   * objections and persuasion. Missing on briefs made before it existed.
+   */
+  plan?: NegotiationPlan;
 }
 
 // ─── Zod Schema (LLM output enforcement) ─────────────────────────────────────
+
+const planText = z.string().trim().min(1);
+const planList = z.array(z.string().trim().min(1)).max(8);
+
+export const NegotiationPlanSchema = z.object({
+  dealType: z.enum(DEAL_TYPES),
+  styleAdvice: planText,
+  ourBatna: planText,
+  theirBatna: planText,
+  zopa: planText,
+  interests: z.object({ ours: planList, theirs: planList }),
+  objectiveCriteria: planList,
+  tradeOffs: z.array(z.object({ give: planText, get: planText, why: z.string() })).max(6),
+  openingOffer: planText,
+  concessionPlan: planList,
+  packages: z.array(z.string().trim().min(1)).max(4),
+  accusationAudit: z.array(z.string().trim().min(1)).max(5),
+  objections: z.array(z.object({ objection: planText, response: planText })).max(6),
+  persuasion: z.array(z.object({ principle: z.enum(INFLUENCE_PRINCIPLES), move: planText })).max(7),
+});
 
 export const StrategyBriefSchema = z.object({
   situationAnalysis: z
@@ -105,6 +165,8 @@ export const StrategyBriefSchema = z.object({
   batnaReminder: z
     .string()
     .min(30, "BATNA reminder must be specific to this session"),
+
+  plan: NegotiationPlanSchema.optional(),
 });
 
 export type StrategyBriefOutput = z.infer<typeof StrategyBriefSchema>;

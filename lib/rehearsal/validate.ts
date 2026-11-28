@@ -8,7 +8,7 @@
 import { z } from "zod";
 import { MeetingSetupSchema, type MeetingSetup } from "@/types/meeting";
 import type { ResearchSummary } from "@/types/research";
-import type { StrategyBrief } from "@/types/strategy";
+import { NegotiationPlanSchema, type StrategyBrief } from "@/types/strategy";
 import { isValidMeetingId } from "@/lib/security/meetingId";
 import {
   REHEARSAL_DIFFICULTIES,
@@ -54,6 +54,8 @@ const RehearsalStrategySchema = z.object({
   suggestedQuestions: briefList,
   redFlags: briefList,
   batnaReminder: briefText,
+  // Only the coach's feedback reads it; a malformed plan is dropped rather than rejected.
+  plan: NegotiationPlanSchema.optional().catch(undefined),
 });
 
 /** Only the findings' claims reach the prompts; everything else is dropped. */

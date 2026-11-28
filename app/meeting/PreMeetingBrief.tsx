@@ -6,6 +6,7 @@ import { isErrorBrief, useMeeting } from "@/lib/context/MeetingContext";
 import type { ResearchSource, ResearchSummary } from "@/types/research";
 import type { StrategyBrief } from "@/types/strategy";
 import { CheatSheet, CitedText, KeyFindings } from "./BriefParts";
+import { NegotiationPlan } from "./NegotiationPlan";
 import CounterpartyHistoryPanel from "@/components/counterparty/CounterpartyHistoryPanel";
 
 type StreamStage = "idle" | "researching" | "research_complete" | "strategizing" | "complete" | "error";
@@ -337,6 +338,8 @@ export function PreMeetingBrief() {
               <CitedText text={localStrategy.recommendedStrategy} research={localResearch} />
             </div>
           ))}
+
+          {localStrategy.plan && renderSection("Negotiation Plan", <NegotiationPlan plan={localStrategy.plan} research={localResearch} />)}
 
           {renderSection("Tactical Questions", (
             <ul className="space-y-3">

@@ -14,6 +14,7 @@ import type { ResearchSummary } from "@/types/research";
 import type { StrategyBrief } from "@/types/strategy";
 import type { RehearsalDifficulty, RehearsalMessage } from "@/types/rehearsal";
 import { UNTRUSTED_DATA_RULES, fenceUntrusted } from "./untrusted";
+import { DEBRIEF_PLAYBOOK } from "./playbook";
 
 const DIFFICULTY_STYLE: Record<RehearsalDifficulty, string> = {
   cooperative:
@@ -112,7 +113,25 @@ function formatTranscript(messages: RehearsalMessage[], setup: MeetingSetup): st
 
 export const REHEARSAL_FEEDBACK_SYSTEM = `You are an experienced negotiation coach reviewing a practice negotiation. You know the trainee's private goal, walk-away point and plan; the AI counterparty they practised against did not.
 
-Give honest, specific coaching. Quote or paraphrase the trainee's actual lines when you point something out, and refer to turns by their [number]. Judge the trainee, not the counterparty. Prefer concrete better phrasings over general advice. If the run was very short, say so and grade only what happened.`;
+Give honest, specific coaching. Quote or paraphrase the trainee's actual lines when you point something out, and refer to turns by their [number]. Judge the trainee, not the counterparty. Prefer concrete better phrasings over general advice, and name the playbook skill each point is about. If the run was very short, say so and grade only what happened.
+
+${DEBRIEF_PLAYBOOK}`;
+
+/** The parts of the prepared plan worth checking a practice run against. Empty without a plan. */
+function formatPlanForFeedback(strategy: StrategyBrief | null): string {
+  const plan = strategy?.plan;
+  if (!plan) return "";
+  return `
+PREPARED PLAN (check whether they used it)
+Opening: ${plan.openingOffer}
+Accusation audit:
+${bullets(plan.accusationAudit)}
+Trades:
+${bullets(plan.tradeOffs.map((t) => `Give ${t.give}, get ${t.get}`))}
+Prepared objection responses:
+${bullets(plan.objections.map((o) => `"${o.objection}" -> ${o.response}`))}
+`;
+}
 
 export function buildFeedbackPrompt(
   setup: MeetingSetup,
@@ -145,7 +164,7 @@ ${strategy?.batnaReminder ?? "(not given)"}
 
 SUGGESTED QUESTIONS THEY PLANNED TO ASK
 ${bullets(strategy?.suggestedQuestions)}
-
+${formatPlanForFeedback(strategy)}
 TRANSCRIPT OF THE PRACTICE RUN
 ${formatTranscript(messages, setup)}
 

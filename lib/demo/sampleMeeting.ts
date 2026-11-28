@@ -122,6 +122,64 @@ export const DEMO_STRATEGY: StrategyBrief = {
   ],
   batnaReminder:
     "If the price stays above $105,000, the RouteHub quote at $92,000 with 24/7 support is a real alternative; migration would take about six weeks.",
+  plan: {
+    dealType: "balanced",
+    styleAdvice:
+      "Both the price and a working relationship matter: you rely on Trackwise day to day and may renew again. Problem-solve and trade across issues rather than haggle on price alone, but stay firm on the numbers.",
+    ourBatna: "Move to RouteHub at $92,000 a year with 24/7 support, accepting about six weeks of migration work.",
+    theirBatna:
+      "Lose a three-year account to a competitor before their fiscal year ends. Fairly sure this hurts them: renewals drive their targets.",
+    zopa:
+      "Roughly $92,000 to $110,000 a year. Their floor is unknown but likely near the RouteHub price for a three-year commitment; your limit is $110,000.",
+    interests: {
+      ours: ["Predictable cost below $96k", "24/7 support for night shifts", "A way out if uptime drops", "No disruptive migration"],
+      theirs: ["Hit renewal targets before December", "Keep a reference account", "Protect list price on new modules", "A longer commitment"],
+    },
+    objectiveCriteria: [
+      "RouteHub's written quote of $92,000 including 24/7 support",
+      "The current contract price of $88,000",
+      "Industry-standard 99.5% uptime commitments",
+    ],
+    tradeOffs: [
+      { give: "A three-year term", get: "Price at or below $96,000", why: "Term length is worth more to them before year end than to you." },
+      { give: "A case study and reference calls", get: "24/7 support included", why: "Costs you little; helps their sales team." },
+      { give: "Signing before their quarter closes", get: "The uptime exit clause", why: "Timing matters to them; the clause protects you." },
+    ],
+    openingOffer:
+      "Open at $90,000 a year for three years with 24/7 support included, justified by the RouteHub quote and the current $88,000 price.",
+    concessionPlan: [
+      "Move to $93,000 only in return for 24/7 support included",
+      "Move to $95,000 only in return for the uptime exit clause",
+      "Settle at $95,800 and offer a case study as the final sweetener",
+    ],
+    packages: [
+      "$96,000 for 3 years, 24/7 support included, uptime exit clause",
+      "$92,000 for 3 years with business-hours support and a support upgrade at cost",
+      "$94,000 for 3 years, 24/7 support, and a case study and two reference calls",
+    ],
+    accusationAudit: [
+      "You might feel we're using the RouteHub quote to squeeze you.",
+      "It may seem like we don't value the new features you've built.",
+      "You probably think we've left this late in your quarter.",
+    ],
+    objections: [
+      {
+        objection: "Migrations are painful, you won't really switch.",
+        response:
+          "Acknowledge it's real work, then say calmly that the six-week plan is already scoped and ask: \"What would make staying the obvious choice for us?\"",
+      },
+      {
+        objection: "This price is only good until Friday.",
+        response:
+          "Ask what happens to the offer after Friday, and say you'd rather get the terms right than rush; offer to sign quickly once price, support and the clause are agreed.",
+      },
+    ],
+    persuasion: [
+      { principle: "reciprocity", move: "Offer the case study first, and name it as something you're glad to do for them." },
+      { principle: "commitment", move: "Get Jordan to agree early that reliable 24/7 support matters for a fleet your size." },
+      { principle: "social_proof", move: "Ask how other customers your size get 24/7 support included." },
+    ],
+  },
 };
 
 /** In the same "Me:" / "Counterparty:" format the live meeting produces. */

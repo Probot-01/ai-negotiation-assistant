@@ -14,6 +14,7 @@
  */
 
 import { z } from "zod";
+import { TECHNIQUE_IDS, type TechniqueId } from "@/lib/prompts/playbook";
 
 // ─── TypeScript Interface ─────────────────────────────────────────────────────
 
@@ -55,6 +56,11 @@ export interface LiveInsight {
    * When present, the UI can highlight this text in the transcript.
    */
   sourceQuote?: string;
+  /**
+   * The playbook move this tip coaches (lib/prompts/playbook.ts), e.g. "label" or
+   * "golden_bridge". Missing when the tip is not a named move, and on older insights.
+   */
+  technique?: TechniqueId;
 }
 
 // ─── Zod Schema (LLM output enforcement) ─────────────────────────────────────
@@ -78,6 +84,8 @@ export const LiveInsightSchema = z.object({
     .datetime({ message: "Timestamp must be a valid ISO 8601 datetime" }),
 
   sourceQuote: z.string().max(300).optional(),
+
+  technique: z.enum(TECHNIQUE_IDS as [TechniqueId, ...TechniqueId[]]).optional(),
 });
 
 export const LiveInsightArraySchema = z.object({

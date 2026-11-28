@@ -6,6 +6,7 @@ import { retrieveContext } from "@/lib/rag/retrieve";
 import type { LiveInsight } from "@/types/insight";
 import type { Concession, DealTerm, PersonRead, Stance, WalkAwayStatus } from "@/types/agents";
 import { findQuoteSpeaker, isNearDuplicate, normalizeText } from "./liveChecks";
+import { TECHNIQUE_IDS, isTechniqueId } from "@/lib/prompts/playbook";
 
 const INSIGHT_TYPES = ["opportunity", "warning", "question", "flag", "commitment"];
 const INSIGHT_TIERS = ["interrupt", "pause", "query"];
@@ -30,9 +31,10 @@ const INSIGHTS_SCHEMA = {
           tier: { type: "string", enum: ["interrupt", "pause", "query"] },
           relatedEntityIds: { type: "array", items: { type: "string" } },
           speaker: { type: "string", enum: ["us", "them", "none"], description: "Who said the words this insight is about." },
-          sourceQuote: { type: "string", description: "The exact words from the transcript this insight is about, copied verbatim. Empty string if none." }
+          sourceQuote: { type: "string", description: "The exact words from the transcript this insight is about, copied verbatim. Empty string if none." },
+          technique: { type: "string", enum: [...TECHNIQUE_IDS, "none"], description: "The playbook move this tip coaches, or none." }
         },
-        required: ["type", "text", "tier", "relatedEntityIds", "speaker", "sourceQuote"],
+        required: ["type", "text", "tier", "relatedEntityIds", "speaker", "sourceQuote", "technique"],
         additionalProperties: false
       }
     },
@@ -106,7 +108,7 @@ export type RawDealTerm = Omit<DealTerm, "updatedAt">;
 export type RawWalkAway = Omit<WalkAwayStatus, "updatedAt">;
 type RawConcession = Omit<Concession, "id" | "timestamp"> & { quote: string };
 type RawPerson = { name: string; stance: Exclude<Stance, "unclear">; caresAbout: string };
-type RawInsight = Omit<LiveInsight, "id" | "timestamp"> & { speaker: "us" | "them" | "none"; sourceQuote: string };
+type RawInsight = Omit<LiveInsight, "id" | "timestamp" | "technique"> & { speaker: "us" | "them" | "none"; sourceQuote: string; technique?: string };
 
 export interface MonitorContext {
   /** The user's walk-away condition from setup, verbatim. */
@@ -229,10 +231,12 @@ CONVERSATION SIGNALS:
 Analyze this moment in the negotiation. Return AT MOST 3 insights. Return an EMPTY ARRAY if nothing notable has happened — it is completely acceptable and often correct to return nothing. Prioritize:
 1. Any commitment or concession just made by either party (tier: interrupt)
 2. Any contradiction between what's being said and what we know from research (tier: interrupt)
-3. A specific, askable question that would advance our position right now (tier: pause)
-4. A pattern worth noting if sentiment signals are notable (tier: pause)
+3. A pressure tactic they just used (tier: interrupt), with the playbook response
+4. A playbook move the moment calls for: they anchored, said no, pushed back, got emotional, asked for a concession, revealed a priority we can trade on, or the talk is stuck (tier: pause)
+5. A specific, askable question that would advance our position right now, phrased as a calibrated "how/what" question (tier: pause)
+6. A pattern worth noting if sentiment signals are notable (tier: pause)
 
-Every insight must be traceable to something specific just said or a specific retrieved fact. Never give generic advice. For each insight, set speaker to who said the words it is about and copy those exact words into sourceQuote. For a commitment, the quote must be the sentence where the commitment was made.
+Every insight must be traceable to something specific just said or a specific retrieved fact. Never give generic advice. When a tip coaches a move, put the exact words for the user to say in quotes, and set technique to that move's id from the playbook (otherwise "none"). For each insight, set speaker to who said the words it is about and copy those exact words into sourceQuote. For a commitment, the quote must be the sentence where the commitment was made.
 
 ALREADY SHOWN TO THE USER (do not repeat these or reword them):
 ${alreadyShown}
@@ -296,6 +300,7 @@ Keep the previous level unless the conversation gives a reason to change it. Fil
         timestamp: now,
         // Only show a quote we could find in the transcript.
         ...(match ? { sourceQuote: raw.sourceQuote.trim() } : {}),
+        ...(isTechniqueId(raw.technique) ? { technique: raw.technique } : {}),
       };
 
       if (insight.type === "commitment") {

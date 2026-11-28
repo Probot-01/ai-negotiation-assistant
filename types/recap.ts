@@ -11,6 +11,7 @@
 import { z } from "zod";
 import type { Commitment } from "./commitment";
 import type { FollowUp } from "./followup";
+import type { TechniqueId } from "@/lib/prompts/playbook";
 
 // ─── Sub-type: Action Item ────────────────────────────────────────────────────
 
@@ -52,6 +53,21 @@ export interface CoachingScore {
   }[];
   /** Measured from the transcript, not judged by the AI. */
   talk: { usShare: number; questions: number; openQuestions: number };
+}
+
+// ─── Sub-type: Skill review ───────────────────────────────────────────────────
+
+export const SKILL_VERDICTS = ["used_well", "missed", "backfired"] as const;
+export type SkillVerdict = (typeof SKILL_VERDICTS)[number];
+
+/** One moment judged against the negotiation playbook (lib/prompts/playbook.ts). */
+export interface SkillReviewItem {
+  technique: TechniqueId;
+  verdict: SkillVerdict;
+  /** What happened, quoting the transcript. */
+  moment: string;
+  /** The exact words to use next time (or to keep using). */
+  betterLine: string;
 }
 
 // ─── TypeScript Interface ─────────────────────────────────────────────────────
@@ -111,6 +127,9 @@ export interface MeetingRecap {
 
   /** How the meeting went against the plan. Missing on recaps made before this existed. */
   coachingScore?: CoachingScore;
+
+  /** Playbook skills used well, missed or misused. Missing on recaps made before this existed. */
+  skillReview?: SkillReviewItem[];
 
   /** The action items as saved for tracking, with ids for ticking them off. Added by /api/recap. */
   followUps?: FollowUp[];

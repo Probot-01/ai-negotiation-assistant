@@ -2,10 +2,68 @@ import { SMART_MODEL, generateJson } from "@/lib/llm";
 import type { MeetingSetup } from "@/types/meeting";
 import type { ResearchSummary } from "@/types/research";
 import type { ExtractedEntity } from "@/types/entity";
-import { StrategyBriefSchema, type StrategyBrief } from "@/types/strategy";
+import { NegotiationPlanSchema, StrategyBriefSchema, type NegotiationPlan, type StrategyBrief } from "@/types/strategy";
+import { DEAL_TYPES, INFLUENCE_PRINCIPLES } from "@/lib/prompts/playbook";
 import { STRATEGY_SYSTEM_PROMPT, STRATEGY_USER_PROMPT } from "@/lib/prompts/strategyAgent";
 import { fenceUntrusted } from "@/lib/prompts/untrusted";
 import { findingLabel, sourceLabel } from "@/lib/research/citations";
+
+const strings = { type: "array", items: { type: "string" } };
+
+/** The playbook-based plan (see PREP_PLAYBOOK). */
+const PLAN_SCHEMA = {
+  type: "object",
+  properties: {
+    dealType: { type: "string", enum: [...DEAL_TYPES], description: "Shell's situational matrix" },
+    styleAdvice: { type: "string" },
+    ourBatna: { type: "string" },
+    theirBatna: { type: "string", description: "Estimate, with how sure we are" },
+    zopa: { type: "string" },
+    interests: {
+      type: "object",
+      properties: { ours: strings, theirs: strings },
+      required: ["ours", "theirs"],
+      additionalProperties: false
+    },
+    objectiveCriteria: strings,
+    tradeOffs: {
+      type: "array",
+      items: {
+        type: "object",
+        properties: { give: { type: "string" }, get: { type: "string" }, why: { type: "string" } },
+        required: ["give", "get", "why"],
+        additionalProperties: false
+      }
+    },
+    openingOffer: { type: "string" },
+    concessionPlan: strings,
+    packages: { ...strings, description: "2-3 offers equally good for us" },
+    accusationAudit: strings,
+    objections: {
+      type: "array",
+      items: {
+        type: "object",
+        properties: { objection: { type: "string" }, response: { type: "string" } },
+        required: ["objection", "response"],
+        additionalProperties: false
+      }
+    },
+    persuasion: {
+      type: "array",
+      items: {
+        type: "object",
+        properties: { principle: { type: "string", enum: [...INFLUENCE_PRINCIPLES] }, move: { type: "string" } },
+        required: ["principle", "move"],
+        additionalProperties: false
+      }
+    }
+  },
+  required: [
+    "dealType", "styleAdvice", "ourBatna", "theirBatna", "zopa", "interests", "objectiveCriteria",
+    "tradeOffs", "openingOffer", "concessionPlan", "packages", "accusationAudit", "objections", "persuasion"
+  ],
+  additionalProperties: false
+};
 
 const STRATEGY_SCHEMA = {
   type: "object",
@@ -21,12 +79,13 @@ const STRATEGY_SCHEMA = {
       description: "Exactly 5 open-ended questions ordered by importance",
     },
     redFlags: { type: "array", items: { type: "string" } },
-    batnaReminder: { type: "string" }
+    batnaReminder: { type: "string" },
+    plan: PLAN_SCHEMA
   },
   required: [
     "situationAnalysis", "theirLikelyPosition", "theirConstraints",
     "ourLeveragePoints", "recommendedStrategy", "suggestedQuestions",
-    "redFlags", "batnaReminder"
+    "redFlags", "batnaReminder", "plan"
   ],
   additionalProperties: false
 };
@@ -124,12 +183,51 @@ export function formatDocumentsForPrompt(docs: DocumentContext | null | undefine
   return parts.join("\n\n");
 }
 
+/**
+ * The plan cleaned up: blank entries dropped, lists capped. Returns undefined when it is
+ * missing or too broken to show, so a bad plan never costs the rest of the brief.
+ */
+export function normalisePlan(input: unknown): NegotiationPlan | undefined {
+  if (!input || typeof input !== "object") return undefined;
+  const p = input as Record<string, unknown>;
+  const text = (v: unknown) => (typeof v === "string" ? v.trim() : "");
+  const list = (v: unknown, max: number) =>
+    (Array.isArray(v) ? v : []).map(text).filter(Boolean).slice(0, max);
+  const records = <K extends string>(v: unknown, keys: readonly K[], required: readonly K[], max: number) =>
+    (Array.isArray(v) ? v : [])
+      .filter((x): x is Record<string, unknown> => Boolean(x) && typeof x === "object")
+      .map((x) => Object.fromEntries(keys.map((k) => [k, text(x[k])])) as Record<K, string>)
+      .filter((x) => required.every((k) => x[k]))
+      .slice(0, max);
+  const interests = (p.interests && typeof p.interests === "object" ? p.interests : {}) as Record<string, unknown>;
+  const candidate = {
+    dealType: p.dealType,
+    styleAdvice: text(p.styleAdvice),
+    ourBatna: text(p.ourBatna),
+    theirBatna: text(p.theirBatna),
+    zopa: text(p.zopa),
+    interests: { ours: list(interests.ours, 8), theirs: list(interests.theirs, 8) },
+    objectiveCriteria: list(p.objectiveCriteria, 8),
+    tradeOffs: records(p.tradeOffs, ["give", "get", "why"] as const, ["give", "get"] as const, 6),
+    openingOffer: text(p.openingOffer),
+    concessionPlan: list(p.concessionPlan, 8),
+    packages: list(p.packages, 4),
+    accusationAudit: list(p.accusationAudit, 5),
+    objections: records(p.objections, ["objection", "response"] as const, ["objection", "response"] as const, 6),
+    persuasion: records(p.persuasion, ["principle", "move"] as const, ["principle", "move"] as const, 7)
+      .filter((x) => (INFLUENCE_PRINCIPLES as readonly string[]).includes(x.principle)),
+  };
+  const checked = NegotiationPlanSchema.safeParse(candidate);
+  return checked.success ? (checked.data as NegotiationPlan) : undefined;
+}
+
 /** Last-resort cleanup so a brief that still fails validation never shows "undefined". */
 export function normaliseBrief(input: Record<string, unknown>): StrategyBrief {
   const text = (v: unknown, fallback: string) => (typeof v === "string" && v.trim() ? v.trim() : fallback);
   const list = (v: unknown) => (Array.isArray(v) ? v.filter((x): x is string => typeof x === "string" && x.trim().length > 0).map((x) => x.trim()) : []);
   const missing = "Not generated — try regenerating the brief.";
   const questions = list(input.suggestedQuestions).slice(0, 5);
+  const plan = normalisePlan(input.plan);
   return {
     situationAnalysis: text(input.situationAnalysis, missing),
     theirLikelyPosition: text(input.theirLikelyPosition, missing),
@@ -139,6 +237,7 @@ export function normaliseBrief(input: Record<string, unknown>): StrategyBrief {
     suggestedQuestions: [0, 1, 2, 3, 4].map((i) => questions[i] ?? "") as StrategyBrief["suggestedQuestions"],
     redFlags: list(input.redFlags),
     batnaReminder: text(input.batnaReminder, missing),
+    ...(plan ? { plan } : {}),
   };
 }
 
@@ -148,6 +247,10 @@ function trimOvershoot(input: Record<string, unknown>): Record<string, unknown> 
   if (Array.isArray(out.suggestedQuestions)) out.suggestedQuestions = out.suggestedQuestions.slice(0, 5);
   if (Array.isArray(out.theirConstraints)) out.theirConstraints = out.theirConstraints.slice(0, 8);
   if (Array.isArray(out.ourLeveragePoints)) out.ourLeveragePoints = out.ourLeveragePoints.slice(0, 8);
+  // The plan is a bonus: clean it up, and drop it rather than fail the brief over it.
+  const plan = normalisePlan(out.plan);
+  if (plan) out.plan = plan;
+  else delete out.plan;
   return out;
 }
 
