@@ -55,6 +55,10 @@ scratch-test.js
 strategy_raw.json
 data/usage/*.json
 
+# backups of meeting data (npm run backup, daily in-app backup)
+data/backups/
+backups/
+
 # paid eval reports (npm run eval)
 evals/results/
 

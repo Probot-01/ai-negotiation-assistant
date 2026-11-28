@@ -75,9 +75,10 @@ describe("checkEnv optional settings", () => {
       TRUST_PROXY_HOPS: "yes",
       COOKIE_SECURE: "maybe",
       LOG_LEVEL: "loud",
+      BACKUP_KEEP: "weekly",
     });
     expect(report.ok).toBe(false);
-    expect(report.invalid).toHaveLength(5);
+    expect(report.invalid).toHaveLength(6);
   });
 
   it("accepts valid values", () => {
@@ -88,6 +89,8 @@ describe("checkEnv optional settings", () => {
       TRUST_PROXY_HOPS: "1",
       COOKIE_SECURE: "true",
       LOG_LEVEL: "debug",
+      BACKUP_KEEP: "14",
+      BACKUP_DIR: "/backups",
     });
     expect(report).toEqual({ ok: true, missing: [], invalid: [], warnings: [] });
   });

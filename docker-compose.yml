@@ -10,8 +10,11 @@ services:
     environment:
       CHROMA_HOST: chroma
       CHROMA_PORT: "8000"
+      # Daily backups go to their own volume, apart from the data they protect.
+      BACKUP_DIR: /app/backups
     volumes:
       - app-data:/app/data
+      - app-backups:/app/backups
     depends_on:
       - chroma
     restart: unless-stopped
@@ -24,4 +27,5 @@ services:
 
 volumes:
   app-data:
+  app-backups:
   chroma-data:

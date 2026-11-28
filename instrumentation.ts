@@ -1,7 +1,7 @@
 /**
  * Runs once when the Next.js server starts. Schedules the meeting-data retention sweep
- * (lib/privacy/retention.ts). The Node-only code is imported inside the runtime check so
- * the Edge build never sees it.
+ * (lib/privacy/retention.ts) and the daily backup (lib/backup/schedule.ts). The Node-only
+ * code is imported inside the runtime check so the Edge build never sees it.
  */
 export async function register() {
   if (process.env.NEXT_RUNTIME === "nodejs") {
@@ -13,5 +13,9 @@ export async function register() {
     }
     const { scheduleRetentionSweep } = await import("./lib/privacy/retentionSchedule");
     scheduleRetentionSweep();
+    if (process.env.NEXT_PHASE !== "phase-production-build") {
+      const { scheduleDailyBackup } = await import("./lib/backup/schedule");
+      scheduleDailyBackup();
+    }
   }
 }

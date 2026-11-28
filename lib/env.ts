@@ -20,6 +20,8 @@ export const OPTIONAL_ENV = [
   "COOKIE_SECURE",
   "LOG_LEVEL",
   "RATE_LIMIT_DISABLED",
+  "BACKUP_KEEP",
+  "BACKUP_DIR",
 ] as const;
 
 export interface EnvReport {
@@ -51,6 +53,10 @@ export function checkEnv(env: EnvSource = process.env): EnvReport {
   const hops = env.TRUST_PROXY_HOPS;
   if (isSet(hops) && !/^\d+$/.test(hops!.trim())) {
     invalid.push("TRUST_PROXY_HOPS must be a whole number (0 when no proxy is in front of the app)");
+  }
+  const keep = env.BACKUP_KEEP;
+  if (isSet(keep) && !/^\d+$/.test(keep!.trim())) {
+    invalid.push("BACKUP_KEEP must be a whole number of daily backups to keep (0 turns backups off)");
   }
   const secure = env.COOKIE_SECURE?.trim().toLowerCase();
   if (isSet(secure) && !["true", "false", "1", "0"].includes(secure!)) {
