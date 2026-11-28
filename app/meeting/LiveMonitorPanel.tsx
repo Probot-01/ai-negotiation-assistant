@@ -6,6 +6,7 @@ import type { LiveInsight } from "@/types/insight";
 import type { Commitment } from "@/types/commitment";
 import { useRouter } from "next/navigation";
 import { AudioCapture, type CaptureMode } from "@/lib/audio/audioCapture";
+import { loadDefaultLanguage } from "@/lib/audio/languages";
 import { useRecordingConsent } from "@/components/consent/useRecordingConsent";
 import type { Concession, DealTerm, LiveResume, PersonRead, WalkAwayStatus } from "@/types/agents";
 import { WalkAwayAlert } from "./WalkAwayAlert";
@@ -483,6 +484,7 @@ export function LiveMonitorPanel() {
 
       const started = await capture.start({
         getDeepgramKey,
+        language: setup?.transcriptionLanguage ?? loadDefaultLanguage(),
 
         onModeChange: (mode) => {
           setCaptureMode(mode)

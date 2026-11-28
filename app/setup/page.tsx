@@ -5,6 +5,13 @@ import { useRouter } from "next/navigation";
 import { useMeeting } from "@/lib/context/MeetingContext";
 import type { MeetingSetup } from "@/types/meeting";
 import { MAX_NAME_CHARS, MAX_NOTES_CHARS, MAX_TEXT_CHARS } from "@/lib/validation/limits";
+import {
+  DEFAULT_LANGUAGE,
+  TRANSCRIPTION_LANGUAGES,
+  isTranscriptionLanguage,
+  loadDefaultLanguage,
+  saveDefaultLanguage,
+} from "@/lib/audio/languages";
 
 type FieldName = keyof Omit<MeetingSetup, "priorities">;
 
@@ -91,8 +98,15 @@ export default function SetupPage() {
     counterpartyContact: "",
     counterpartyRole: "",
     meetingTopic: "",
-    existingNotes: ""
+    existingNotes: "",
+    transcriptionLanguage: DEFAULT_LANGUAGE,
   });
+
+  useEffect(() => {
+    // The language picked last time is the default; read after mount so server and client render alike.
+    const saved = loadDefaultLanguage();
+    setFormData((prev) => ({ ...prev, transcriptionLanguage: saved }));
+  }, []);
 
   useEffect(() => {
     // Other pages redirect here with ?error=missing_data when there's no meeting yet.
@@ -107,6 +121,11 @@ export default function SetupPage() {
     if (errors[name as FieldName] && value.trim()) {
       setErrors((prev) => ({ ...prev, [name]: undefined }));
     }
+  };
+
+  const handleLanguageChange = (e: React.ChangeEvent<HTMLSelectElement>) => {
+    const { value } = e.target;
+    if (isTranscriptionLanguage(value)) setFormData((prev) => ({ ...prev, transcriptionLanguage: value }));
   };
 
   const handlePriorityChange = (index: number, value: string) => {
@@ -207,6 +226,7 @@ export default function SetupPage() {
       ...formData,
       priorities: formData.priorities.map((p) => p.trim()) as [string, string, string],
     };
+    if (trimmed.transcriptionLanguage) saveDefaultLanguage(trimmed.transcriptionLanguage);
     setMeetingData(meetingId, trimmed);
     router.push("/meeting");
   };
@@ -336,6 +356,18 @@ export default function SetupPage() {
 
               <Field label="Meeting topic or agenda" name="meetingTopic">
                 {(a) => <textarea {...a} name="meetingTopic" maxLength={MAX_TEXT_CHARS} value={formData.meetingTopic} onChange={handleChange} rows={2} className={`${inputClass} resize-none`} />}
+              </Field>
+
+              <Field label="Meeting language" name="transcriptionLanguage" hint="What the live transcript listens for. Your pick is remembered for next time.">
+                {(a) => (
+                  <select {...a} name="transcriptionLanguage" value={formData.transcriptionLanguage ?? DEFAULT_LANGUAGE} onChange={handleLanguageChange} className={inputClass}>
+                    {TRANSCRIPTION_LANGUAGES.map((l) => (
+                      <option key={l.code} value={l.code}>
+                        {l.label}
+                      </option>
+                    ))}
+                  </select>
+                )}
               </Field>
 
               <Field label="Existing notes" name="existingNotes">

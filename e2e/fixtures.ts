@@ -59,6 +59,8 @@ export interface FakeDeepgram {
   /** Closes the socket from the "server" side, like a network drop. */
   drop: () => Promise<void>;
   connections: () => number;
+  /** The URL of the latest connection, with the query the app sent to Deepgram. */
+  lastUrl: () => string | null;
 }
 
 type Fixtures = {
@@ -82,9 +84,11 @@ export const test = base.extend<Fixtures>({
     let frames = 0;
     let current: WebSocketRoute | null = null;
     let connections = 0;
+    let lastUrl: string | null = null;
     let audioWaiters: Array<() => void> = [];
     await page.routeWebSocket(/^wss:\/\/api\.deepgram\.com\/v1\/listen/, (ws) => {
       connections++;
+      lastUrl = ws.url();
       current = ws;
       ws.onMessage((message) => {
         if (typeof message === "string") return; // KeepAlive / CloseStream
@@ -105,6 +109,7 @@ export const test = base.extend<Fixtures>({
         await current?.close({ code: 1011, reason: "e2e drop" });
       },
       connections: () => connections,
+      lastUrl: () => lastUrl,
     });
   },
 });

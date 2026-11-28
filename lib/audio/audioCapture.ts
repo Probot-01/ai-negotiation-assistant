@@ -3,6 +3,7 @@
 import { DeepgramStream, type DeepgramResult } from './deepgramStream'
 import { EchoFilter } from './echoFilter'
 import { PCM_CAPTURE_WORKLET, floatChannelsToInt16 } from './pcm'
+import { DEFAULT_LANGUAGE, deepgramLanguageParams, type TranscriptionLanguage } from './languages'
 
 /**
  * two-channel: the mic (you) and the shared tab (them) go to Deepgram as separate channels,
@@ -16,6 +17,8 @@ export type CaptureStatus = 'idle' | 'requesting' | 'active' | 'reconnecting' | 
 export interface AudioCaptureOptions {
   /** Fetches a fresh short-lived Deepgram key. Called again on every reconnect. */
   getDeepgramKey: () => Promise<string>
+  /** Speech-to-text language for this meeting. Defaults to English (India). */
+  language?: TranscriptionLanguage
   /** voice: the diarized voice within the channel, which tells apart several people on their side. */
   onTranscript: (text: string, speakerNum: number, isFinal: boolean, voice: number) => void
   onError: (error: string) => void
@@ -30,10 +33,13 @@ export interface AudioCaptureOptions {
 /** Audio kept while reconnecting to Deepgram, in seconds. */
 const RECONNECT_BUFFER_SECONDS = 60
 
-export function deepgramParams(mode: CaptureMode, sampleRate: number): Record<string, string> {
+export function deepgramParams(
+  mode: CaptureMode,
+  sampleRate: number,
+  language: TranscriptionLanguage = DEFAULT_LANGUAGE,
+): Record<string, string> {
   return {
-    model: 'nova-2',
-    language: 'en-IN',
+    ...deepgramLanguageParams(language),
     punctuate: 'true',
     smart_format: 'true',
     // In two-channel mode diarization still separates several people on the tab side.
@@ -127,7 +133,7 @@ export class AudioCapture {
       let reconnecting = false
       this.stream = new DeepgramStream({
         getKey: options.getDeepgramKey,
-        params: deepgramParams(mode, sampleRate),
+        params: deepgramParams(mode, sampleRate, options.language),
         maxBufferBytes: sampleRate * 2 * channels * RECONNECT_BUFFER_SECONDS,
         onResult: (result) => {
           const speakerNum = speakerFor(mode, result)

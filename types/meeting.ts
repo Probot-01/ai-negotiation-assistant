@@ -7,6 +7,7 @@
  */
 import { z } from "zod";
 import { MAX_NAME_CHARS, MAX_NOTES_CHARS, MAX_TEXT_CHARS } from "@/lib/validation/limits";
+import { LANGUAGE_CODES } from "@/lib/audio/languages";
 
 export { MAX_NAME_CHARS, MAX_NOTES_CHARS, MAX_TEXT_CHARS };
 
@@ -24,7 +25,9 @@ export const MeetingSetupSchema = z.object({
   counterpartyContact: name(),
   counterpartyRole: name(),
   meetingTopic: text(),
-  existingNotes: z.string().max(MAX_NOTES_CHARS, `Limited to ${MAX_NOTES_CHARS.toLocaleString("en-US")} characters`).optional()
+  existingNotes: z.string().max(MAX_NOTES_CHARS, `Limited to ${MAX_NOTES_CHARS.toLocaleString("en-US")} characters`).optional(),
+  /** Speech-to-text language for the live meeting. Missing on older meetings: the saved default applies. */
+  transcriptionLanguage: z.enum(LANGUAGE_CODES).optional()
 });
 
 export type MeetingSetup = z.infer<typeof MeetingSetupSchema>;
